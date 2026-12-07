@@ -1,0 +1,6 @@
+{
+  "packages/cli/src/**/*.ts": [
+    "pnpm --filter mini-trellis exec eslint --fix",
+    "pnpm --filter mini-trellis exec prettier --write"
+  ]
+}

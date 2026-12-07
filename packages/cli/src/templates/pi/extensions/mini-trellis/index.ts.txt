@@ -1,0 +1,140 @@
+import { createRequire } from "node:module";
+import { existsSync, readdirSync, statSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { dirname, join } from "node:path";
+import { homedir } from "node:os";
+
+type JsonObject = Record<string, unknown>;
+
+interface PiExtensionContext {
+  ui?: {
+    notify?: (msg: string, type?: "info" | "warning" | "error") => void;
+  };
+}
+
+function exists(p: string): boolean {
+  try {
+    return existsSync(p);
+  } catch {
+    return false;
+  }
+}
+
+function findRoot(start: string): string {
+  let dir = start;
+  for (let i = 0; i < 12; i++) {
+    if (exists(join(dir, ".trellis"))) return dir;
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return start;
+}
+
+function isDir(p: string): boolean {
+  try {
+    return statSync(p).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function specIndexes(root: string): string[] {
+  const specDir = join(root, ".trellis", "spec");
+  if (!exists(specDir)) return [];
+  const paths: string[] = [];
+  if (exists(join(specDir, "guides", "index.md"))) {
+    paths.push(".trellis/spec/guides/index.md");
+  }
+  try {
+    const subs = readdirSync(specDir)
+      .filter((name) => !name.startsWith(".") && name !== "guides" && isDir(join(specDir, name)))
+      .sort();
+    for (const sub of subs) {
+      if (exists(join(specDir, sub, "index.md"))) {
+        paths.push(`.trellis/spec/${sub}/index.md`);
+        continue;
+      }
+      try {
+        const nested = readdirSync(join(specDir, sub))
+          .filter((layer) => !layer.startsWith(".") && isDir(join(specDir, sub, layer)))
+          .sort();
+        for (const layer of nested) {
+          if (exists(join(specDir, sub, layer, "index.md"))) {
+            paths.push(`.trellis/spec/${sub}/${layer}/index.md`);
+          }
+        }
+      } catch {
+        // Ignore nested directory read errors
+      }
+    }
+  } catch {
+    return paths;
+  }
+  return paths;
+}
+
+function currentTaskContext(root: string): string | null {
+  if (!exists(join(root, ".trellis", ".current-task"))) return null;
+  try {
+    const file = join(root, ".trellis", "scripts", "task-record.cjs");
+    const load = createRequire(join(root, "package.json"));
+    return load(file).startupContext(root) || null;
+  } catch {
+    return "Task recovery failed. Stop affected work; refresh the project and check the task record.";
+  }
+}
+
+function buildStartupContext(root: string): string {
+  const task = currentTaskContext(root);
+  let entry: string;
+  try {
+    const script = join(root, ".trellis", "scripts", "common", "knowledge_catalog.py");
+    entry = execFileSync(process.platform === "win32" ? "python" : "python3", ["-I", "-X", "utf8", script], {
+      cwd: root,
+      input: specIndexes(root).join("\n"),
+      encoding: "utf8",
+      timeout: 3000,
+      stdio: ["pipe", "pipe", "pipe"],
+    }).trim();
+  } catch {
+    entry = "Open .trellis/index.md if present, or the relevant .trellis/spec/ index.";
+  }
+  return `<session-context>
+mini-trellis memory is available on demand. Do not announce this hook.
+Use \`mini-trellis mem docs <query>\` for relevant prior decisions or conventions;
+include the affected path/identifier when useful. Unrelated edits need no history lookup.
+Use \`mini-trellis mem read <ref>\` only if an excerpt lacks needed context or qualifiers.
+Reuse the summary and current task after compact. Compaction does not reload skills or history, and does not trigger \`mem recall\`, \`mem search\`, \`mem read\`, or a new memory record. Search only for a specific missing fact;
+use \`mini-trellis mem search <keyword>\` for missing dialogue evidence. Never treat stale or missing sources as current rules.
+Keep confirmed decisions in \`.trellis/research/<topic>.md\` and lasting rules in \`.trellis/spec/\`.
+A rejected approach that later work should not retry can be recorded and labeled rejected.
+Record with \`/mini-trellis-remember\` or \`python3 ./.trellis/scripts/add_session.py\`. Ordinary edits and unconfirmed
+guesses are not new decisions. Do not create a git commit unless the user explicitly asks.
+${entry ? `${entry}\n` : ""}</session-context>` + (task ? `\n<current-task>\n${task}\n</current-task>` : "");
+}
+
+export default function trellisExtension(pi: {
+  on?: (
+    event: string,
+    handler: (event: unknown, ctx?: PiExtensionContext) => unknown,
+  ) => void;
+}): void {
+  if (process.env.TRELLIS_SUBAGENT_CHILD === "1") return;
+  const root = findRoot(process.cwd() || homedir());
+
+  pi.on?.("before_agent_start", (event) => {
+    const cur = (event as { systemPrompt?: string }).systemPrompt ?? "";
+    const startup = buildStartupContext(root);
+    const base = cur.replace(/<mini-trellis-startup>[\s\S]*?<\/mini-trellis-startup>/g, "").trimEnd();
+    return {
+      systemPrompt: [base, `<mini-trellis-startup>\n${startup}\n</mini-trellis-startup>`].filter(Boolean).join("\n\n"),
+    };
+  });
+
+  pi.on?.("context", () => {
+    // keep extension loaded; no extra injection
+  });
+
+  void (0 as unknown as JsonObject);
+}

@@ -1,0 +1,432 @@
+/**
+ * Phase 6: fresh `mini-trellis init` writes a four-host memory skeleton.
+ * No task.py / workflow.md / tasks/ / start-continue-finish-work.
+ */
+
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+vi.mock("figlet", () => ({
+  default: { textSync: vi.fn(() => "mini-trellis") },
+}));
+vi.mock("inquirer", () => ({
+  default: { prompt: vi.fn() },
+}));
+
+import inquirer from "inquirer";
+
+import { init } from "../../src/commands/init.js";
+import { setWriteMode } from "../../src/utils/file-writer.js";
+import { resetResolvedPythonCommand } from "../../src/configurators/shared.js";
+import {
+  collectPlatformTemplates,
+  PLATFORM_IDS,
+} from "../../src/configurators/index.js";
+import { runRefresh } from "../../src/commands/refresh.js";
+import {
+  hashContent,
+  readManifest,
+  writeManifest,
+} from "../../src/utils/managed-manifest.js";
+
+function has(cmd: string, args: string[]): boolean {
+  try {
+    execFileSync(cmd, args, { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+const canRun = has("git", ["--version"]) && has("python3", ["--version"]);
+
+const noop = (): void => undefined;
+
+function git(cwd: string, ...args: string[]): void {
+  execFileSync("git", ["-C", cwd, ...args], { stdio: "ignore" });
+}
+
+function exists(root: string, rel: string): boolean {
+  return fs.existsSync(path.join(root, rel));
+}
+
+function walkFiles(root: string): string[] {
+  const out: string[] = [];
+  function walk(dir: string): void {
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const abs = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        walk(abs);
+      } else {
+        out.push(path.relative(root, abs).split(path.sep).join("/"));
+      }
+    }
+  }
+  if (fs.existsSync(root)) walk(root);
+  return out.sort();
+}
+
+describe.skipIf(!canRun)("init memory-layer skeleton", () => {
+  let tmpDir: string;
+
+  beforeEach(async () => {
+    tmpDir = fs.realpathSync(
+      fs.mkdtempSync(path.join(os.tmpdir(), "mini-trellis-init-")),
+    );
+    git(tmpDir, "init", "-q", "-b", "main");
+    git(tmpDir, "config", "user.email", "t@example.com");
+    git(tmpDir, "config", "user.name", "Test");
+    vi.spyOn(process, "cwd").mockReturnValue(tmpDir);
+    vi.spyOn(console, "log").mockImplementation(noop);
+    vi.spyOn(console, "warn").mockImplementation(noop);
+    vi.spyOn(console, "error").mockImplementation(noop);
+    resetResolvedPythonCommand();
+    await init({
+      yes: true,
+      force: true,
+      user: "tester",
+      claude: true,
+      codex: true,
+      opencode: true,
+      opencodeVersion: "1",
+      pi: true,
+    });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    resetResolvedPythonCommand();
+    setWriteMode("ask");
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it.each([false, true])(
+    "restores local-state ignores on reinit without a host flag (identity=%s)",
+    async (withIdentity) => {
+      const ignorePath = path.join(tmpDir, ".trellis/.gitignore");
+      fs.rmSync(ignorePath);
+      await init({ yes: true, ...(withIdentity ? { user: "tester" } : {}) });
+      expect(fs.readFileSync(ignorePath, "utf8")).toContain(".runtime/");
+    },
+  );
+
+  it("repairs missing local-state ignore rules when adding a host", async () => {
+    const ignorePath = path.join(tmpDir, ".trellis/.gitignore");
+    fs.rmSync(ignorePath);
+    await init({ yes: true, user: "tester", cursor: true });
+    fs.mkdirSync(path.join(tmpDir, ".trellis/.runtime/hooks"), {
+      recursive: true,
+    });
+    fs.writeFileSync(
+      path.join(tmpDir, ".trellis/.runtime/hooks/cursor.json"),
+      "{}\n",
+    );
+    const ignored = execFileSync(
+      "git",
+      [
+        "-C",
+        tmpDir,
+        "check-ignore",
+        ".trellis/.developer",
+        ".trellis/.runtime/hooks/cursor.json",
+      ],
+      { encoding: "utf8" },
+    )
+      .trim()
+      .split("\n");
+    expect(ignored).toEqual([
+      ".trellis/.developer",
+      ".trellis/.runtime/hooks/cursor.json",
+    ]);
+
+    const custom =
+      "# User-owned rules\n.runtime/\n.developer\nprivate-notes/\n";
+    fs.writeFileSync(ignorePath, custom);
+    await init({ yes: true, cursor: true });
+    expect(fs.readFileSync(ignorePath, "utf8")).toBe(custom);
+  });
+
+  it("tracks Codex hook scripts and uses the selected Python command", async () => {
+    vi.stubEnv("TRELLIS_PYTHON_CMD", "python3 -X utf8");
+    try {
+      await init({ yes: true, force: true, user: "tester", codex: true });
+      const relative = ".codex/hooks/session-start.py";
+      const actual = fs.readFileSync(path.join(tmpDir, relative), "utf8");
+      expect(actual).toContain("$mini-trellis-remember");
+      const configPath = ".codex/hooks.json";
+      const config = fs.readFileSync(path.join(tmpDir, configPath), "utf8");
+      expect(config).toContain("python3 -X utf8");
+      expect(readManifest(tmpDir).files[relative]).toBe(hashContent(actual));
+      expect(runRefresh({ cwd: tmpDir, codex: true }).ok).toBe(true);
+
+      // An owned old hook can then update normally, without confirmation.
+      const old = actual + "\n# previous official template\n";
+      fs.writeFileSync(path.join(tmpDir, relative), old);
+      const manifest = readManifest(tmpDir);
+      manifest.files[relative] = hashContent(old);
+      writeManifest(tmpDir, manifest);
+      expect(runRefresh({ cwd: tmpDir, codex: true }).ok).toBe(true);
+      expect(fs.readFileSync(path.join(tmpDir, relative), "utf8")).toBe(actual);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("writes research/, short spec, remember, and four-host SessionStart", () => {
+    expect(fs.readFileSync(path.join(tmpDir, ".trellis/config.yaml"), "utf8")).toContain("session_auto_commit: false");
+    expect(exists(tmpDir, ".trellis/research/README.md")).toBe(true);
+    expect(exists(tmpDir, ".trellis/research/archive")).toBe(true);
+    expect(exists(tmpDir, ".trellis/spec/guides/mini-memory.md")).toBe(true);
+    expect(exists(tmpDir, ".trellis/spec/guides/index.md")).toBe(true);
+    expect(exists(tmpDir, ".trellis/scripts/add_session.py")).toBe(true);
+    expect(exists(tmpDir, ".trellis/config.yaml")).toBe(true);
+    expect(exists(tmpDir, "AGENTS.md")).toBe(true);
+
+    expect(exists(tmpDir, ".claude/commands/mini-trellis/remember.md")).toBe(
+      true,
+    );
+    expect(exists(tmpDir, ".claude/hooks/session-start.py")).toBe(true);
+    expect(
+      exists(tmpDir, ".claude/skills/mini-trellis-session-insight/SKILL.md"),
+    ).toBe(true);
+    expect(
+      exists(tmpDir, ".claude/skills/mini-trellis-update-spec/SKILL.md"),
+    ).toBe(true);
+
+    expect(
+      exists(tmpDir, ".agents/skills/mini-trellis-remember/SKILL.md"),
+    ).toBe(true);
+    expect(exists(tmpDir, ".codex/hooks.json")).toBe(true);
+    expect(exists(tmpDir, ".codex/hooks/session-start.py")).toBe(true);
+    const codexHooks = JSON.parse(
+      fs.readFileSync(path.join(tmpDir, ".codex/hooks.json"), "utf8"),
+    );
+    const codexSessionStart = codexHooks.hooks.SessionStart[0];
+    expect(codexSessionStart.matcher).toBe("startup|resume|clear|compact");
+    expect(codexSessionStart.hooks[0].additionalContextLimit).toBe(2500);
+
+    expect(exists(tmpDir, ".opencode/commands/mini-trellis/remember.md")).toBe(
+      true,
+    );
+    expect(exists(tmpDir, ".opencode/plugins/session-start.js")).toBe(true);
+
+    expect(exists(tmpDir, ".pi/extensions/mini-trellis/index.ts")).toBe(true);
+    expect(exists(tmpDir, ".pi/prompts/mini-trellis-remember.md")).toBe(true);
+
+    const config = fs.readFileSync(
+      path.join(tmpDir, ".trellis/config.yaml"),
+      "utf-8",
+    );
+    expect(config).toContain(
+      'session_commit_message: "[mini-trellis] journal"',
+    );
+
+    const agents = fs.readFileSync(path.join(tmpDir, "AGENTS.md"), "utf-8");
+    expect(agents).toMatch(/mini-trellis/);
+    expect(agents).not.toMatch(/finish-work|continue-work|\/trellis:start/);
+
+    // AGENTS.md and the spec seed are shared across hosts and written without
+    // placeholder resolution, so they must not carry {{...}} literals.
+    const memoryGuide = fs.readFileSync(
+      path.join(tmpDir, ".trellis/spec/guides/mini-memory.md"),
+      "utf-8",
+    );
+    expect(agents).not.toMatch(/\{\{/);
+    expect(memoryGuide).not.toMatch(/\{\{/);
+    expect(agents).toMatch(/\/mini-trellis:remember/);
+
+    // init never writes .trellis/.version: nothing in mini-trellis reads it,
+    // and its presence only re-arms the Trellis CLI's update prompt.
+    expect(exists(tmpDir, ".trellis/.version")).toBe(false);
+  });
+
+  it("does not write task.py, workflow.md, tasks/, or start/finish-work", () => {
+    expect(exists(tmpDir, ".trellis/scripts/task.py")).toBe(false);
+    expect(exists(tmpDir, ".trellis/workflow.md")).toBe(false);
+    expect(exists(tmpDir, ".trellis/tasks")).toBe(false);
+
+    const files = walkFiles(tmpDir);
+    const forbidden = files.filter((rel) => {
+      const base = rel.split("/").pop() ?? rel;
+      return (
+        base === "start.md" ||
+        base === "continue.md" ||
+        base === "finish-work.md" ||
+        base === "task.py" ||
+        base === "workflow.md" ||
+        rel.includes("/commands/trellis/") ||
+        rel.includes("/extensions/trellis/")
+      );
+    });
+    expect(forbidden).toEqual([]);
+  });
+
+  it("records a new installation's session without making a git commit", () => {
+    const count = () => execFileSync("git", ["rev-list", "--all", "--count"], { cwd: tmpDir, encoding: "utf8" }).trim();
+    const before = count();
+    execFileSync("python3", [".trellis/scripts/add_session.py", "--title", "Synthetic confirmed decision"], { cwd: tmpDir, stdio: "pipe" });
+    expect(count()).toBe(before);
+    expect(fs.readFileSync(path.join(tmpDir, ".trellis/workspace/tester/journal-1.md"), "utf8")).toContain("Synthetic confirmed decision");
+  });
+
+  it("installs and refreshes the same history reference for every host without touching knowledge", async () => {
+    await init({
+      yes: true,
+      user: "tester",
+      dsh: true,
+      cursor: true,
+      codebuddy: true,
+      zcode: true,
+      kiro: true,
+      omp: true,
+    });
+    const surfaces = PLATFORM_IDS.map((host) => {
+      const templates = collectPlatformTemplates(host);
+      const entry = [...(templates ?? [])].find(([rel]) =>
+        rel.endsWith("mini-trellis-session-insight/SKILL.md"),
+      );
+      if (!entry) throw new Error(`Missing session-insight for ${host}`);
+      const [relative, content] = entry;
+      const reference = path.posix.join(
+        path.posix.dirname(relative),
+        "references/organize-history.md",
+      );
+      const expected = templates?.get(reference);
+      expect(expected).toBeDefined();
+      expect(fs.readFileSync(path.join(tmpDir, relative), "utf8")).toBe(content);
+      expect(fs.readFileSync(path.join(tmpDir, reference), "utf8")).toBe(
+        expected,
+      );
+      // This checks installation/link resolution, not model compliance.
+      expect(content).toContain("(references/organize-history.md)");
+      return { relative, content, reference, expected };
+    });
+    expect(new Set(surfaces.map((surface) => surface.expected)).size).toBe(1);
+    const kept = [
+      "README.md",
+      ".trellis/workspace/tester/journal-1.md",
+      ".trellis/workspace/tester/index.md",
+    ];
+    fs.writeFileSync(
+      path.join(tmpDir, "README.md"),
+      "# Existing English project description\n",
+    );
+    const before = kept.map((rel) =>
+      fs.readFileSync(path.join(tmpDir, rel), "utf8"),
+    );
+    const manifest = readManifest(tmpDir);
+    const uniqueSurfaces = [
+      ...new Map(surfaces.map((surface) => [surface.relative, surface])).values(),
+    ];
+    for (const { relative, reference } of uniqueSurfaces) {
+      const previous = "# Session Insight\n\nPrevious lookup-only entry.\n";
+      fs.writeFileSync(path.join(tmpDir, relative), previous);
+      manifest.files[relative] = hashContent(previous);
+      fs.rmSync(path.join(tmpDir, reference));
+      manifest.files = Object.fromEntries(
+        Object.entries(manifest.files).filter(([rel]) => rel !== reference),
+      );
+    }
+    writeManifest(tmpDir, manifest);
+    expect(runRefresh({ cwd: tmpDir, dryRun: true, json: true }).ok).toBe(true);
+    expect(fs.existsSync(path.join(tmpDir, surfaces[0].reference))).toBe(false);
+    expect(runRefresh({ cwd: tmpDir, json: true }).ok).toBe(true);
+    for (const { relative, content, reference, expected } of surfaces) {
+      expect(fs.readFileSync(path.join(tmpDir, relative), "utf8")).toBe(content);
+      expect(fs.readFileSync(path.join(tmpDir, reference), "utf8")).toBe(
+        expected,
+      );
+    }
+    kept.forEach((rel, index) =>
+      expect(fs.readFileSync(path.join(tmpDir, rel), "utf8")).toBe(before[index]),
+    );
+    const again = runRefresh({ cwd: tmpDir, json: true });
+    expect(
+      again.items
+        .filter((item) => item.path.includes("mini-trellis-session-insight"))
+        .every((item) => item.action === "unchanged"),
+    ).toBe(true);
+  });
+
+  it("refreshes selected templates through full re-initialize while keeping custom memory files", async () => {
+    const refreshed = [
+      ".trellis/scripts/get_context.py",
+      ".claude/hooks/session-start.py",
+      ".codex/hooks/session-start.py",
+      ".opencode/lib/session-utils.js",
+      ".pi/extensions/mini-trellis/index.ts",
+    ];
+    const originals = refreshed.map((rel) =>
+      fs.readFileSync(path.join(tmpDir, rel), "utf-8"),
+    );
+    for (const rel of refreshed)
+      fs.writeFileSync(path.join(tmpDir, rel), "old template\n");
+    const preserved = [
+      ".trellis/config.yaml",
+      ".trellis/workspace/index.md",
+      ".trellis/spec/guides/index.md",
+      ".trellis/spec/guides/mini-memory.md",
+    ];
+    for (const rel of preserved)
+      fs.writeFileSync(path.join(tmpDir, rel), "custom content\n");
+    const journalPath = path.join(
+      tmpDir,
+      ".trellis/workspace/tester/journal-1.md",
+    );
+    const journal = fs.readFileSync(journalPath, "utf-8");
+    vi.spyOn(process, "stdin", "get").mockReturnValue({
+      isTTY: true,
+    } as unknown as typeof process.stdin);
+    vi.mocked(inquirer.prompt).mockImplementation((async (
+      questions: { name: string; message: string }[],
+    ) => {
+      const question = questions[0];
+      if (question.name === "tools")
+        return { tools: ["claude", "codex", "opencode", "pi"] };
+      if (question.message.startsWith("mini-trellis is already initialized"))
+        return { action: "full" };
+      return {
+        action: refreshed.some((rel) => question.message.includes(rel))
+          ? "overwrite"
+          : "skip",
+      };
+    }) as typeof inquirer.prompt);
+
+    await init({});
+
+    refreshed.forEach((rel, index) =>
+      expect(fs.readFileSync(path.join(tmpDir, rel), "utf-8")).toBe(
+        originals[index],
+      ),
+    );
+    for (const rel of preserved)
+      expect(fs.readFileSync(path.join(tmpDir, rel), "utf-8")).toBe(
+        "custom content\n",
+      );
+    expect(fs.readFileSync(journalPath, "utf-8")).toBe(journal);
+  });
+
+  it("merges existing instructions and host JSON without dropping user settings", async () => {
+    fs.writeFileSync(
+      path.join(tmpDir, "AGENTS.md"),
+      "# Project rules\n\n" + fs.readFileSync(path.join(tmpDir, "AGENTS.md"), "utf8"),
+    );
+    fs.writeFileSync(
+      path.join(tmpDir, ".claude/settings.json"),
+      JSON.stringify({ permissions: { allow: ["Read"] } }, null, 2) + "\n",
+    );
+
+    await init({ yes: true, claude: true, user: "tester" });
+
+    const agents = fs.readFileSync(path.join(tmpDir, "AGENTS.md"), "utf-8");
+    expect(agents).toContain("# Project rules");
+    expect(agents).toContain("/mini-trellis:remember");
+    const settings = JSON.parse(
+      fs.readFileSync(path.join(tmpDir, ".claude/settings.json"), "utf-8"),
+    ) as { permissions: { allow: string[] }; hooks?: unknown };
+    expect(settings.permissions.allow).toEqual(["Read"]);
+    expect(settings.hooks).toBeDefined();
+  });
+});

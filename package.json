@@ -1,0 +1,19 @@
+{
+  "private": true,
+  "packageManager": "pnpm@10.32.1",
+  "scripts": {
+    "prepare": "husky",
+    "build": "pnpm --filter mini-trellis-core build && pnpm --filter mini-trellis build",
+    "build:core": "pnpm --filter mini-trellis-core build",
+    "build:cli": "pnpm --filter mini-trellis build",
+    "test": "pnpm --filter mini-trellis-core test && pnpm --filter mini-trellis test",
+    "test:core": "pnpm --filter mini-trellis-core test",
+    "test:cli": "pnpm --filter mini-trellis test",
+    "lint": "pnpm --filter mini-trellis-core lint && pnpm --filter mini-trellis lint",
+    "typecheck": "pnpm --filter mini-trellis-core build && pnpm --filter mini-trellis typecheck"
+  },
+  "devDependencies": {
+    "husky": "^9.1.7",
+    "lint-staged": "^16.2.7"
+  }
+}
