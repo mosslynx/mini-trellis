@@ -1,8 +1,10 @@
 # Documentation
 
-mini-trellis keeps project knowledge in Markdown and searches it alongside local coding-agent conversations. These guides describe **v0.4.1**.
+mini-trellis keeps project knowledge in Markdown and searches it alongside local coding-agent conversations. These guides describe **v0.5.0-local**.
 
 ## Start here
+
+[v0.5.0-local release notes and upgrade steps](releases/v0.5.0-local.md)
 
 | Your starting point | Guide |
 | --- | --- |

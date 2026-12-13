@@ -43,9 +43,9 @@ This is an illustrative note; replace the policy and sources with those confirme
 
 ## A journal entry
 
-Use `mini-trellis-remember` after updating the topic. A useful journal names the changed files, the verification performed and its result, and links to the spec or research note. Routine formatting edits need no knowledge entry.
+Use `mini-trellis-remember` to update and verify the owning topic. Write a journal only on request or for a milestone or handoff worth finding by date. Reuse the original entry for the same event and outcome. Omit `--topic` for a standalone handoff. Nonempty `.md` and `.mdx` files under root `docs/` or `doc/` are valid topic links.
 
-A confirmed or corrected project rule triggers this flow unless you ask not to save it. Keep one current rule in its existing document, with its conditions intact: “when X, do not Y” must not become “never Y.” Verify the saved section once, then finish the journal entry in the same turn. For a memory-only request, the reply is one short sentence with the actual topic and journal links. When code is implemented, update affected descriptions and stale implementation status as part of that change.
+A confirmed or corrected project rule triggers this flow unless you ask not to save it. Keep one current rule in its existing document, with its conditions intact: “when X, do not Y” must not become “never Y.” Verify the saved section once, then finish any requested journal entry in the same turn. For a memory-only request, the reply is one short sentence with links to the actual topic and any journal entry written. When code is implemented, update affected descriptions and stale implementation status as part of that change.
 
 Test bullets retain the supplied outcome, including failures or tests not run. No commit evidence means only that there are no associated commits. A successful recorder exit verifies the journal and index, not the topic's meaning or the completion of development.
 

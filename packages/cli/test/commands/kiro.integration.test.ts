@@ -38,6 +38,7 @@ beforeEach(() => {
   setWriteMode("skip");
 });
 afterEach(() => {
+  vi.unstubAllEnvs();
   vi.restoreAllMocks();
   resetResolvedPythonCommand();
   setWriteMode("ask");
@@ -45,11 +46,13 @@ afterEach(() => {
 });
 
 describe("Kiro project lifecycle", () => {
-  it("installs three skills and emits plain SessionStart context with the Kiro skill command", async () => {
+  it("installs five skills and emits plain SessionStart context with the Kiro skill command", async () => {
     await install();
     expect(fs.readdirSync(path.join(cwd, ".kiro/skills")).sort()).toEqual([
+      "mini-trellis-plan",
       "mini-trellis-remember",
       "mini-trellis-session-insight",
+      "mini-trellis-task",
       "mini-trellis-update-spec",
     ]);
     expect(JSON.parse(read(config))).toMatchObject({
@@ -153,6 +156,8 @@ describe("Kiro project lifecycle", () => {
     write(".kiro/hooks/user.json", "{}");
     write(".kiro/skills/user/SKILL.md", "user skill");
     write(".kiro/agents/custom.json", "{}");
+    // The disposable project has uncommitted developer data.
+    vi.stubEnv("TRELLIS_ALLOW_DIRTY_UNINSTALL","1");
     await uninstall({ yes: true });
     expect(JSON.parse(read(config)).hooks).toEqual([userHook]);
     expect(read(".kiro/skills/user/SKILL.md")).toBe("user skill");

@@ -6,7 +6,7 @@
 </h1>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.4.4--local-28785e?style=flat-square&amp;labelColor=173f35" alt="version 0.4.4-local" />
+  <img src="https://img.shields.io/badge/version-0.5.0--local-28785e?style=flat-square&amp;labelColor=173f35" alt="version 0.5.0-local" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-64766f?style=flat-square&amp;labelColor=173f35" alt="AGPL-3.0 license" /></a>
   <img src="https://img.shields.io/badge/node-%E2%89%A518.17-28785e?style=flat-square&amp;labelColor=173f35" alt="Node.js >= 18.17" />
   <img src="https://img.shields.io/badge/python-%E2%89%A53.9-28785e?style=flat-square&amp;labelColor=173f35" alt="Python >= 3.9" />
@@ -15,12 +15,12 @@
 <p align="center"><strong>Project knowledge, ready for the next session.</strong></p>
 
 <p align="center">
-  A customized fork of <a href="https://github.com/Tiger-zzZ/mini-trellis">Tiger-zzZ/mini-trellis</a> (<code>0.4.4-local</code>).<br/>
+  A customized fork of <a href="https://github.com/Tiger-zzZ/mini-trellis">Tiger-zzZ/mini-trellis</a> (<code>0.5.0-local</code>).<br/>
   Keep conventions, research, tasks, and session journals in project Markdown; search local docs and agent history across Claude Code, Codex, Antigravity, ZCode, and DeepSeek Harness.
 </p>
 
 <p align="center">
-  <a href="#whats-in-044-local">What's New</a> ·
+  <a href="#whats-in-050-local">What's New</a> ·
   <a href="#installation-from-source">Install</a> ·
   <a href="#quick-start">Quick Start</a> ·
   <a href="#supported-agents">Supported Agents</a> ·
@@ -30,11 +30,20 @@
 
 ---
 
-## What's in `0.4.4-local`
+## What's in `0.5.0-local`
+
+[Release notes and upgrade steps](docs/releases/v0.5.0-local.md) · [Command reference](docs/commands.md)
+
+Select tasks per conversation in Codex, Claude Code and Antigravity. When another window changes the selected task, AGY checks the latest state before the next model call. Run `mini-trellis doctor` to see how the task was selected, the last hook run and the most recent nonempty output.
 
 This repository combines **local workflow customizations** with selective **upstream `v0.4.4` improvements** (focused on daily coding hosts; Factory Droid and Trae are intentionally excluded):
 
 ### Local Customizations
+
+The integration keeps a single v1 task record per goal. Each session selects its own task. Existing Markdown plans stay in place for read-only review. Selection, implementation permission and progress are independent.
+
+Use `mini-trellis status` to see current work, unresolved checks, 30-day task counts and observed hook activity. Run `mini-trellis mem check` to review knowledge findings. Both commands are read-only and skip conversation history. [Task verification](docs/using.md) supports optional prerequisites and file tracking.
+
 - **Lightweight `task` tracking & permission gates**: `mini-trellis task` tracks multi-step progress, checks, partial pauses (`step-pause`), direction adoption (`adopt`), and explicit implementation permission without turning routine edits into ceremony.
 - **Scoped document search & combined recall**: `mini-trellis mem docs "<query>" --path <path>` narrows lookups to current project docs; `mini-trellis mem recall` preserves default `"all"` search across documents and dialogue.
 - **Disciplined compact recovery**: After context compaction, hooks reuse the conversation summary and selected task state without forcing unsolicited history replay or skill reloads.
@@ -80,7 +89,7 @@ npm link
 
 # Verify
 mini-trellis --version
-# -> 0.4.4-local
+# -> 0.5.0-local
 ```
 
 > Re-run `pnpm build` in the repository root after pulling updates; because `npm link` links directly to `packages/cli`, the global `mini-trellis` binary picks up new builds automatically.
@@ -157,7 +166,7 @@ pnpm test        # Run Vitest suites (core + cli)
 ## Repository Structure
 
 - [`packages/core`](packages/core/) — `mini-trellis-core`: local document indexing/search, lexical scoring, multi-platform conversation adapters (Claude, Codex, OpenCode, Pi, Antigravity), and recall/read APIs.
-- [`packages/cli`](packages/cli/) — `mini-trellis`: CLI commands (`init`, `refresh`, `doctor`, `mem`, `task`, `migrate`, `uninstall`), host configurators, Python shared hooks, and bundled skills.
+- [`packages/cli`](packages/cli/) — `mini-trellis` CLI commands (`init`, `refresh`, `doctor`, `status`, `mem`, `task`, `migrate`, `uninstall`), host configurators, Python shared hooks, and bundled skills.
 - [`docs/`](docs/index.md) — User guides, command reference, migration notes, and benchmarks.
 
 ---

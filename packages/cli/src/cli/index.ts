@@ -6,8 +6,16 @@ import { upgrade } from "../commands/upgrade.js";
 import { uninstall } from "../commands/uninstall.js";
 import { runMem } from "../commands/mem.js";
 import { runDoctor } from "../commands/doctor.js";
+import { runStatus } from "../commands/status.js";
 import { refresh } from "../commands/refresh.js";
-import { createTask, runTaskAction, adoptTask } from "../commands/task.js";
+import {
+  createTask,
+  runTaskAction,
+  adoptTask,
+  findTasks,
+  taskRevision,
+  taskSnapshot,
+} from "../commands/task.js";
 import { readFileSync } from "node:fs";
 import { PACKAGE_NAME, VERSION } from "../constants/version.js";
 import { getConfiguredPlatforms } from "../configurators/index.js";
@@ -119,7 +127,7 @@ program
   )
   .option(
     "--tag <tag>",
-    "npm dist-tag or version to install (default follows current channel: latest, beta, or rc)",
+    "npm dist-tag or version to install (required for local builds)",
   )
   .option(
     "--dry-run",
@@ -198,18 +206,60 @@ const task = program
   .command("task")
   .description("Create and continue a multi-step project task");
 
+function collectStepOption(value: string, previous: string[]): string[] {
+  return [...previous, value];
+}
+
 task
   .command("create")
-  .description("Create a task record and make it the current task")
+  .description("Create a task and select it when a host session is available")
   .requiredOption("--title <text>", "Task title")
   .requiredOption("--goal <text>", "Task goal")
   .requiredOption("--scope <text>", "Files or areas the task may change")
-  .option("--reference <path>", "Reference file; repeat for multiple files", (value: string, previous: string[] = []) => [...previous, value], [])
-  .option("--done <condition>", "Completion condition; repeat for multiple conditions", (value: string, previous: string[] = []) => [...previous, value], [])
-  .option("--step <title>", "Task step; repeat for each ordered step", (value: string, previous: string[] = []) => [...previous, value], [])
-  .option("--check <text>", "Check for the corresponding --step; repeat in the same order", (value: string, previous: string[] = []) => [...previous, value], [])
-  .option("--inspect-only", "Create the task without permission to change implementation")
-  .option("--implement", "Record implementation permission already given by the user")
+  .option(
+    "--depends <step=earlier,...>",
+    "Require earlier checks, e.g. 3=1,2 (repeatable)",
+    collectStepOption,
+    [],
+  )
+  .option(
+    "--watch <step=path>",
+    "Recheck when this file changes after passing, e.g. 1=src/a.ts (repeatable)",
+    collectStepOption,
+    [],
+  )
+  .option(
+    "--reference <path>",
+    "Reference file; repeat for multiple files",
+    (value: string, previous: string[] = []) => [...previous, value],
+    [],
+  )
+  .option(
+    "--done <condition>",
+    "Completion condition; repeat for multiple conditions",
+    (value: string, previous: string[] = []) => [...previous, value],
+    [],
+  )
+  .option(
+    "--step <title>",
+    "Task step; repeat for each ordered step",
+    (value: string, previous: string[] = []) => [...previous, value],
+    [],
+  )
+  .option(
+    "--check <text>",
+    "Check for the corresponding --step; repeat in the same order",
+    (value: string, previous: string[] = []) => [...previous, value],
+    [],
+  )
+  .option(
+    "--inspect-only",
+    "Create the task without permission to change implementation",
+  )
+  .option(
+    "--implement",
+    "Record implementation permission already given by the user",
+  )
   .action((options: Record<string, unknown>) => {
     try {
       const record = createTask({
@@ -220,143 +270,239 @@ task
         completion: options.done as string[],
         steps: options.step as string[],
         checks: options.check as string[],
+        depends: options.depends as string[],
+        watch: options.watch as string[],
         inspectOnly: options.inspectOnly as boolean,
         implement: options.implement as boolean,
       });
-      console.log(`Created .trellis/tasks/${record.id}.md and selected it as the current task.`);
+      console.log(
+        `Created .trellis/tasks/${record.id}.md. Use task context ${record.id} to review it.`,
+      );
     } catch (error) {
-      console.error(chalk.red("Error:"), error instanceof Error ? error.message : error);
+      console.error(
+        chalk.red("Error:"),
+        error instanceof Error ? error.message : error,
+      );
       process.exitCode = 1;
     }
   });
 
-task.command("list").description("List task records").action(() => {
+function taskQuery(read: () => string): void {
   try {
-    console.log(runTaskAction({ action: "list" }));
+    console.log(read());
   } catch (error) {
-    console.error(chalk.red("Error:"), error instanceof Error ? error.message : error);
+    console.error(error instanceof Error ? error.message : error);
     process.exitCode = 1;
   }
-});
+}
 
-task.command("context [id]").description("Show only the current task state needed to continue").action((id?: string) => {
-  try {
-    console.log(runTaskAction({ action: "context", id }));
-  } catch (error) {
-    console.error(chalk.red("Error:"), error instanceof Error ? error.message : error);
-    process.exitCode = 1;
-  }
-});
+task
+  .command("find [goal]")
+  .description("Read-only discovery of v1 tasks and existing plans")
+  .option("--offset <number>", "Continue each directory from this entry", "0")
+  .action((goal: string | undefined, options: { offset: string }) =>
+    taskQuery(() =>
+      JSON.stringify(
+        findTasks(process.cwd(), Number(options.offset), goal),
+        null,
+        2,
+      ),
+    ),
+  );
+task
+  .command("revision <id>")
+  .description("Get the SHA-256 of the full original task")
+  .action((id: string) => taskQuery(() => taskRevision(id)));
+task
+  .command("snapshot <id>")
+  .description("Read proposal Markdown and base revision together as JSON")
+  .action((id: string) => taskQuery(() => JSON.stringify(taskSnapshot(id))));
+task
+  .command("unselect <id-or-path>")
+  .description("Clear this session only if the original still matches")
+  .action((id: string) =>
+    taskQuery(() => runTaskAction({ action: "unselect", id })),
+  );
 
-task.command("show <id>").description("Read the current task record on demand")
+task
+  .command("list")
+  .description("List task records")
+  .action(() => taskQuery(() => runTaskAction({ action: "list" })));
+task
+  .command("context [id-or-path]")
+  .description("Review the original without changing session selection")
+  .action((id?: string) =>
+    taskQuery(() => runTaskAction({ action: "context", id })),
+  );
+task
+  .command("show <id>")
+  .description("Read the current task record on demand")
   .option("--history", "Include previous requirements and check attempts")
-  .action((id: string, options: {history?: boolean}) => {
-  try {
-    console.log(runTaskAction({ action: "show", id, history: options.history }));
-  } catch (error) {
-    console.error(chalk.red("Error:"), error instanceof Error ? error.message : error);
-    process.exitCode = 1;
-  }
-});
+  .action((id: string, options: { history?: boolean }) =>
+    taskQuery(() =>
+      runTaskAction({ action: "show", id, history: options.history }),
+    ),
+  );
+task
+  .command("select <id-or-path>")
+  .description("Select a task or Markdown plan in this host session")
+  .action((id: string) =>
+    taskQuery(() => runTaskAction({ action: "select", id })),
+  );
 
-task.command("select <id>").description("Select the unfinished task to restore by default").action((id: string) => {
-  try {
-    console.log(runTaskAction({ action: "select", id }));
-  } catch (error) {
-    console.error(chalk.red("Error:"), error instanceof Error ? error.message : error);
-    process.exitCode = 1;
-  }
-});
-
-task.command("pause <id>").description("Pause a task without changing its implementation permission").action((id: string) => {
-  try {
-    console.log(runTaskAction({ action: "pause", id }));
-  } catch (error) {
-    console.error(chalk.red("Error:"), error instanceof Error ? error.message : error);
-    process.exitCode = 1;
-  }
-});
-
-task.command("resume <id>").description("Resume a paused task").action((id: string) => {
-  try {
-    console.log(runTaskAction({ action: "resume", id }));
-  } catch (error) {
-    console.error(chalk.red("Error:"), error instanceof Error ? error.message : error);
-    process.exitCode = 1;
-  }
-});
-
-task.command("permission <id> <level>")
-  .description("Set implementation permission to inspect-only or implement")
-  .action((id: string, level: string) => {
-    try {
-      if (level !== "inspect-only" && level !== "implement") {
+const baseHelp =
+  "Reject the change if the original no longer matches this revision";
+for (const action of ["pause", "resume"] as const) {
+  task
+    .command(`${action} <id>`)
+    .description(`${action} the task while preserving permission`)
+    .option("--base <revision>", baseHelp)
+    .action((id: string, opts: { base?: string }) =>
+      taskQuery(() => runTaskAction({ action, id }, process.cwd(), opts.base)),
+    );
+}
+task
+  .command("permission <id> <level>")
+  .description("Record inspection or implementation permission")
+  .option("--base <revision>", baseHelp)
+  .action((id: string, level: string, opts: { base?: string }) =>
+    taskQuery(() => {
+      if (level !== "inspect-only" && level !== "implement")
         throw new Error("Permission must be inspect-only or implement.");
-      }
-      console.log(runTaskAction({ action: "set-permission", id, permission: level === "implement" ? "implement" : "inspect_only" }));
-    } catch (error) {
-      console.error(chalk.red("Error:"), error instanceof Error ? error.message : error);
-      process.exitCode = 1;
-    }
-  });
+      return runTaskAction(
+        {
+          action: "set-permission",
+          id,
+          permission: level === "implement" ? "implement" : "inspect_only",
+        },
+        process.cwd(),
+        opts.base,
+      );
+    }),
+  );
 
-task.command("step-start <id> <number>").description("Mark the selected task step in progress").action((id: string, number: string) => {
-  try {
-    console.log(runTaskAction({ action: "step-start", id, step: Number(number) }));
-  } catch (error) {
-    console.error(chalk.red("Error:"), error instanceof Error ? error.message : error);
-    process.exitCode = 1;
+for (const action of ["step-start", "step-pause", "step-resume"] as const) {
+  task
+    .command(`${action} <id> <number>`)
+    .option("--base <revision>", baseHelp)
+    .action((id: string, number: string, opts: { base?: string }) =>
+      taskQuery(() =>
+        runTaskAction(
+          { action, id, step: Number(number) },
+          process.cwd(),
+          opts.base,
+        ),
+      ),
+    );
+}
+
+for (const action of ["step-complete", "step-fail"] as const) {
+  const check = task
+    .command(`${action} <id> <number>`)
+    .description(
+      action === "step-complete"
+        ? "Record a verified pass for an in-progress step"
+        : "Record an observed failure for an in-progress step",
+    )
+    .usage(
+      `<id> <number> --result <text>${action === "step-complete" ? " --passed" : ""} [--base <revision>]`,
+    )
+    .showHelpAfterError()
+    .requiredOption("--result <text>", "What the check actually showed")
+    .option("--base <revision>", baseHelp);
+  if (action === "step-complete") {
+    check.requiredOption("--passed", "Confirm the check passed");
   }
-});
-
-for (const [name, actionName] of [["step-complete", "step-complete"], ["step-fail", "step-fail"]] as const) {
-  task.command(`${name} <id> <number>`)
-    .description(name === "step-complete" ? "Record a passing check and complete a step" : "Record a failed check without completing a step")
-    .requiredOption("--result <text>", "Actual check result")
-    .option("--passed", "Confirm that the recorded check passed")
-    .action((id: string, number: string, options: Record<string, unknown>) => {
-      try {
-        if (actionName === "step-complete" && options.passed !== true) {
-          throw new Error("Pass --passed only after the check succeeds; otherwise record step-fail.");
-        }
-        const action = actionName === "step-complete"
-          ? { action: actionName, id, step: Number(number), result: options.result as string, passed: true as const }
-          : { action: actionName, id, step: Number(number), result: options.result as string };
-        console.log(runTaskAction(action));
-      } catch (error) {
-        console.error(chalk.red("Error:"), error instanceof Error ? error.message : error);
-        process.exitCode = 1;
-      }
-    });
+  check.action(
+    (id: string, number: string, opts: { base?: string; result: string }) =>
+      taskQuery(() => {
+        const step = Number(number);
+        const result = opts.result;
+        return runTaskAction(
+          action === "step-complete"
+            ? { action, id, step, result, passed: true }
+            : { action, id, step, result },
+          process.cwd(),
+          opts.base,
+        );
+      }),
+  );
 }
 
-for (const action of ["step-pause", "step-resume"] as const) {
-  task.command(`${action} <id> <number>`).action((id: string, number: string) => {
-    try { console.log(runTaskAction({action, id, step: Number(number)})); }
-    catch (error) { console.error(error instanceof Error ? error.message : error); process.exitCode = 1; }
-  });
-}
-
-task.command("adopt <id>")
-  .description("Adopt a prepared task Markdown after updating affected business documents; pause implementation")
+task
+  .command("adopt <id>")
+  .description(
+    "Adopt a prepared task Markdown after updating affected business documents; pause implementation",
+  )
+  .requiredOption(
+    "--base <revision>",
+    "Revision from task snapshot before preparing the proposal",
+  )
   .requiredOption("--from <file>", "Prepared replacement task Markdown")
   .requiredOption("--reason <text>", "Decision explicitly adopted by the user")
-  .requiredOption("--affected <numbers>", "Affected steps in the replacement, comma-separated")
-  .action((id: string, options: {from: string; reason: string; affected: string}) => {
-    try { console.log(adoptTask(id, readFileSync(options.from, "utf8"), options.reason, options.affected.split(",").map(Number))); }
-    catch (error) { console.error(error instanceof Error ? error.message : error); process.exitCode = 1; }
+  .requiredOption(
+    "--affected <numbers>",
+    "Affected steps in the replacement, comma-separated",
+  )
+  .action(
+    (
+      id: string,
+      options: { base: string; from: string; reason: string; affected: string },
+    ) => {
+      try {
+        console.log(
+          adoptTask(
+            id,
+            readFileSync(options.from, "utf8"),
+            options.reason,
+            options.affected.split(",").map(Number),
+            process.cwd(),
+            options.base,
+          ),
+        );
+      } catch (error) {
+        console.error(error instanceof Error ? error.message : error);
+        process.exitCode = 1;
+      }
+    },
+  );
+
+task
+  .command("complete <id>")
+  .description("Complete a task after every step has a passing check")
+  .option(
+    "--base <revision>",
+    "Reject completion if the task changed during verification",
+  )
+  .requiredOption(
+    "--result <text>",
+    "Actual verification of the task completion conditions",
+  )
+  .action((id: string, options: { result: string; base?: string }) => {
+    try {
+      console.log(
+        runTaskAction(
+          { action: "complete", id, result: options.result },
+          process.cwd(),
+          options.base,
+        ),
+      );
+    } catch (error) {
+      console.error(
+        chalk.red("Error:"),
+        error instanceof Error ? error.message : error,
+      );
+      process.exitCode = 1;
+    }
   });
 
-task.command("complete <id>").description("Complete a task after every step has a passing check")
-  .requiredOption("--result <text>", "Actual verification of the task completion conditions")
-  .action((id: string, options: {result: string}) => {
-  try {
-    console.log(runTaskAction({ action: "complete", id, result: options.result }));
-  } catch (error) {
-    console.error(chalk.red("Error:"), error instanceof Error ? error.message : error);
-    process.exitCode = 1;
-  }
-});
+program
+  .command("status")
+  .description(
+    "Show selected work, local task activity, knowledge and hook observations",
+  )
+  .option("--json", "Output machine-readable JSON")
+  .action((opts: { json?: boolean }) => runStatus(!!opts.json));
 
 program
   .command("doctor")

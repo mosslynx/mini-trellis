@@ -2,7 +2,7 @@
  * SessionStart contract: short entry point, with research recalled on demand.
  */
 
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { vi, afterEach, beforeEach, describe, expect, it } from "vitest";
 import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -11,7 +11,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { ModuleKind, transpileModule } from "typescript";
 
 import { buildSessionContext } from "../../src/templates/opencode/lib/session-utils.js";
-import { parseTask, renderTask, taskStartupContext, type TaskRecord } from "../../src/commands/task.js";
+import { runTaskAction, parseTask, renderTask, taskStartupContext, type TaskRecord } from "../../src/commands/task.js";
 import { buildDoctorReport } from "../../src/commands/doctor.js";
 
 const CLI_ROOT = path.resolve(
@@ -79,22 +79,39 @@ function writeCurrentTask(tmp: string, id = "task-one"): void {
     title: "Current task",
     status: "active",
     permission: "inspect_only",
-    goal: "Verify the current contract. " + "long task background ".repeat(1000),
+    goal: "Verify the current contract.",
     scope: "src/",
     references: ["docs/contract.md"],
     completion: ["all tests pass"],
     steps: [
-      { title: "Check the contract", status: "in_progress", result: "", check: "Compare the cited section" },
-      { title: "Continue later", status: "pending", result: "", check: "Run relevant tests" },
+      {
+        title: "Check the contract",
+        status: "in_progress",
+        result: "",
+        check: "Compare the cited section",
+      },
+      {
+        title: "Continue later",
+        status: "pending",
+        result: "",
+        check: "Run relevant tests",
+      },
     ],
     createdAt: "2026-11-20T00:00:00.000Z",
     updatedAt: "2026-11-20T00:00:00.000Z",
   };
-  fs.writeFileSync(
-    path.join(tasks, `${id}.md`),
-    renderTask(state),
-  );
-  fs.writeFileSync(path.join(tmp, ".trellis", ".current-task"), `${id}\n`);
+  fs.writeFileSync(path.join(tasks, `${id}.md`), renderTask(state));
+  vi.stubEnv("MINI_TRELLIS_TASK_FILE", path.join(tasks, id + ".md"));
+}
+
+function bind(tmp: string, host: string, session: string, id = "task-one") {
+  const key = host === "codex" ? "CODEX_THREAD_ID" : "CLAUDE_CODE_SESSION_ID";
+  vi.stubEnv(key, session);
+  try {
+    runTaskAction({ action: "select", id }, tmp);
+  } finally {
+    vi.stubEnv(key, undefined);
+  }
 }
 
 /** A migrated task directory: one topic, not one note per file inside it. */
@@ -193,6 +210,7 @@ describe.skipIf(!hasPython())("session-start memory contract", () => {
   });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
@@ -215,6 +233,7 @@ describe.skipIf(!hasPython())("session-start memory contract", () => {
       expect(runtime?.level).toBe("ok");
       expect(runtime?.detail).toContain("deduped");
       expect(runtime?.detail).toContain("0 chars");
+      expect(runtime?.detail).toContain(`Last injection: ${first.text.length} chars`);
       expect(hook(host, "new").text).toBe(first.text);
       for (const source of ["compact", "clear", "resume"]) {
         const text = hook(host, "same", source).text;
@@ -598,6 +617,7 @@ describe.skipIf(!hasPython())("session-start memory contract", () => {
 
   it("restores only the selected task state after compact and does not load its history", () => {
     writeCurrentTask(tmpDir);
+    bind(tmpDir,"claude","task-restore");
     const first = hook("claude", "task-restore").text;
     expect(first).toContain("Current task: Current task");
     expect(first).toContain("inspection only");
@@ -616,10 +636,41 @@ describe.skipIf(!hasPython())("session-start memory contract", () => {
 
   it("does not scan old task records when no task is selected", () => {
     writeCurrentTask(tmpDir);
-    fs.unlinkSync(path.join(tmpDir, ".trellis", ".current-task"));
+    fs.writeFileSync(path.join(tmpDir, ".trellis", ".current-task"),"task-one");
     const text = hook("claude", "no-selected-task").text;
     expect(text).not.toContain("<current-task>");
     expect(text).not.toContain("Current task: Current task");
+  });
+
+  it("isolates windows, ignores inherited project hints, and never broadcasts legacy state", () => {
+    writeCurrentTask(tmpDir, "alpha");
+    writeCurrentTask(tmpDir, "beta");
+    const other = path.join(tmpDir, "other");
+    stampMemorySkeleton(other);
+    fs.writeFileSync(path.join(tmpDir, ".trellis/.current-task"), "beta");
+    bind(tmpDir, "codex", "one", "alpha");
+    bind(tmpDir, "codex", "two", "beta");
+    const env = { CODEX_PROJECT_DIR: tmpDir, ZCODE_PROJECT_DIR: other };
+    expect(hook("codex", "one", "compact", env).text).toContain("alpha.md");
+    expect(hook("codex", "two", "resume", env).text).toContain("beta.md");
+    expect(hook("codex", "three", "compact", env).text).not.toContain(
+      "<current-task>",
+    );
+    expect(hook("codex", "one", "clear", env).text).not.toContain(
+      "<current-task>",
+    );
+    expect(hook("codex", "one", "resume", env).text).toContain("alpha.md");
+    expect(
+      hook("codex", "one", "compact", { CODEX_PROJECT_DIR: other }).text,
+    ).toBe("");
+    expect(fs.existsSync(path.join(other, ".trellis/.runtime"))).toBe(false);
+    fs.writeFileSync(path.join(tmpDir, ".trellis/tasks/alpha.md"), "bad");
+    expect(hook("codex", "one", "compact", env).text).toContain(
+      "Task recovery failed",
+    );
+    expect(
+      fs.readFileSync(path.join(tmpDir, ".trellis/.current-task"), "utf8"),
+    ).toBe("beta");
   });
 
   it("OpenCode restores the selected task without including its long background", () => {
@@ -645,6 +696,7 @@ describe.skipIf(!hasPython())("session-start memory contract", () => {
     fs.writeFileSync(file, renderTask(task));
     const expected = taskStartupContext(tmpDir);
     for (const host of ["claude", "codex", "codebuddy", "zcode"]) {
+      if(["claude","codex"].includes(host))bind(tmpDir,host,`bounded-${host}`);
       const text = hook(host, `bounded-${host}`, "compact").text;
       expect(text.length).toBeLessThanOrEqual(4000);
       expect(text).toContain(expected);
@@ -943,6 +995,7 @@ describe.skipIf(!hasPython())("session-start memory contract", () => {
       const packages = Array.from({ length: count }, (_, i) =>
         `  long-workspace-package-${i}:\n    path: pkgs/p${i}`);
       fs.writeFileSync(path.join(tmpDir, ".trellis/config.yaml"), ["packages:", ...packages].join("\n"));
+      bind(tmpDir,"codex",`combined-budget-${count}`);
       const pyText = hook("codex", `combined-budget-${count}`, "compact").text;
       const ocText = buildSessionContext({ directory: tmpDir });
       for (const text of [pyText, ocText]) {
@@ -966,6 +1019,7 @@ describe.skipIf(!hasPython())("session-start memory contract", () => {
     // An oversized dynamic state header (e.g. 5000-char developer name) must also stay bounded without breaking tags.
     fs.writeFileSync(path.join(tmpDir, ".trellis/.developer"), `name=${"dev".repeat(1700)}\n`);
     fs.writeFileSync(path.join(tmpDir, ".trellis/config.yaml"), 'session_commit_message: "[mini-trellis] journal"\n');
+    bind(tmpDir,"codex","long-header-compact");
     const longHeaderPy = hook("codex", "long-header-compact", "compact").text;
     const longHeaderOc = buildSessionContext({ directory: tmpDir });
     for (const text of [longHeaderPy, longHeaderOc]) {

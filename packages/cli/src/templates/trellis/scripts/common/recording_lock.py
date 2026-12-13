@@ -27,10 +27,15 @@ def recording_lock(
     if not trellis.is_dir() or trellis.is_symlink():
         raise OSError("project is not initialized; no recording files were created")
     directory = trellis / ".runtime"
-    lock_path = directory / lock_name
-    if not lock_path.resolve().is_relative_to(repo_root.resolve()):
+    root = repo_root.resolve()
+    if not directory.resolve().is_relative_to(root):
         raise OSError("recording lock escapes the project")
-    directory.mkdir(parents=True, exist_ok=True)
+    # On Windows a concurrent mkdir during resolve() can leave the lock
+    # path with an extended prefix. Ensure its parent exists first.
+    directory.mkdir(exist_ok=True)
+    lock_path = directory / lock_name
+    if not lock_path.resolve().is_relative_to(root):
+        raise OSError("recording lock escapes the project")
     with lock_path.open("a+b") as handle:
         if os.name == "nt":
             import msvcrt

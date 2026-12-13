@@ -6,7 +6,7 @@
 </h1>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.4.4--local-28785e?style=flat-square&amp;labelColor=173f35" alt="version 0.4.4-local" />
+  <img src="https://img.shields.io/badge/version-0.5.0--local-28785e?style=flat-square&amp;labelColor=173f35" alt="version 0.5.0-local" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-64766f?style=flat-square&amp;labelColor=173f35" alt="AGPL-3.0 license" /></a>
   <img src="https://img.shields.io/badge/node-%E2%89%A518.17-28785e?style=flat-square&amp;labelColor=173f35" alt="Node.js >= 18.17" />
   <img src="https://img.shields.io/badge/python-%E2%89%A53.9-28785e?style=flat-square&amp;labelColor=173f35" alt="Python >= 3.9" />
@@ -15,12 +15,12 @@
 <p align="center"><strong>让项目知识延续到下一次开发。</strong></p>
 
 <p align="center">
-  基于 <a href="https://github.com/Tiger-zzZ/mini-trellis">Tiger-zzZ/mini-trellis</a> 的定制分支（<code>0.4.4-local</code>）。<br/>
+  基于 <a href="https://github.com/Tiger-zzZ/mini-trellis">Tiger-zzZ/mini-trellis</a> 的定制分支（<code>0.5.0-local</code>）。<br/>
   在项目 Markdown 中维护架构约定、调研结论、任务状态与会话日志，支持跨 Claude Code、Codex、Antigravity、ZCode、DeepSeek Harness 的统一检索与记忆接力。
 </p>
 
 <p align="center">
-  <a href="#044-local-核心特性">版本特性</a> ·
+  <a href="#050-local-核心特性">版本特性</a> ·
   <a href="#从源码安装">源码安装</a> ·
   <a href="#快速开始">快速开始</a> ·
   <a href="#支持的-agent-宿主">支持平台</a> ·
@@ -30,11 +30,20 @@
 
 ---
 
-## `0.4.4-local` 核心特性
+## `0.5.0-local` 核心特性
+
+[版本说明与升级步骤](docs/releases/v0.5.0-local.md) · [命令参考](docs/commands_CN.md)
+
+在 Codex、Claude Code 和 Antigravity 中按会话选择任务。其他窗口改动任务后，AGY 在下一次模型调用前检查当前状态。用 `mini-trellis doctor` 查看绑定方式、最近一次 Hook 执行和最近一次实际输出。
 
 本仓库在保留本地定制工作流的基础上，同步合入了官方 `v0.4.4` 的核心记忆与宿主增强能力（面向日常常用宿主，未引入 Factory Droid 与 Trae）：
 
 ### 本地定制能力
+
+本次融合沿用一份 v1 任务原件，按会话选择任务。普通 Markdown 计划原位只读。实施权限、步骤进度与会话选择分别核对，升级时保留旧文件。
+
+运行 `mini-trellis status` 查看当前任务、未通过的检查、近 30 天的任务统计和最近的 Hook 记录。运行 `mini-trellis mem check` 查看需要核对的知识文档。两个命令都只读，不扫描会话历史。[任务依赖与复核](docs/using_CN.md)支持在创建时指定前置步骤和需要跟踪的文件。
+
 - **轻量 `task` 任务与实施权限门禁**：内置 `mini-trellis task` 跟踪多步骤进度、核验项、局部暂停（`step-pause`）、方向采纳（`adopt`）以及明确的实施授权边界。
 - **限定目录的文档检索与混合召回**：支持 `mini-trellis mem docs "<query>" --path <path>` 精准检索当前项目文档；`mini-trellis mem recall` 保留默认 `"all"` 文档 + 对话混合检索。
 - **克制的压缩恢复策略**：上下文压缩（compact）后仅复用摘要与当前选中任务状态，不强制触发无理由的历史重放或技能重载。
@@ -80,7 +89,7 @@ npm link
 
 # 验证版本
 mini-trellis --version
-# -> 0.4.4-local
+# -> 0.5.0-local
 ```
 
 > 后续拉取更新后只需在仓库根目录重新执行 `pnpm build`，全局链接的 `mini-trellis` 会自动生效。
@@ -157,7 +166,7 @@ pnpm test        # 运行 core 与 cli 全量 Vitest 测试
 ## 仓库结构
 
 - [`packages/core`](packages/core/) — `mini-trellis-core`：本地文档检索、中文词法评分、多平台会话适配器（Claude / Codex / OpenCode / Pi / Antigravity）与 `recall` / `read` 核心 API。
-- [`packages/cli`](packages/cli/) — `mini-trellis`：CLI 命令（`init`、`refresh`、`doctor`、`mem`、`task`、`migrate`、`uninstall`）、各宿主配置器、Python 共享钩子与内置技能。
+- [`packages/cli`](packages/cli/) — `mini-trellis` 的 CLI 命令（`init`、`refresh`、`doctor`、`status`、`mem`、`task`、`migrate`、`uninstall`）、各宿主配置器、Python 共享钩子与内置技能。
 - [`docs/`](docs/index_CN.md) — 使用指南、命令文档、迁移说明与评测数据。
 
 ---

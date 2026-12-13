@@ -11,8 +11,9 @@ Run project commands from the repository root. `mini-trellis --help`, `<command>
 | `upgrade` | Update the global CLI and refresh the current initialized project | `--dry-run`, `--tag <tag-or-version>` |
 | `refresh` | Update managed project files | `--dry-run`, `--json`, agent flags, `--opencode-version <version>` |
 | `doctor` | Inspect configuration, files, and the last observed hook result | `--json` |
+| `status` | Review selected work, project counts and last observed hooks | `--json` |
 | `platforms` | List configured agents | `--json` |
-| `task` | Create and continue multi-step work | `create`, `list`, `context`, `show`, `select`, `pause`, `resume`, `permission`, step checks, `complete` |
+| `task` | Create and continue multi-step work | `create`, `list`, `find`, `context`, `show`, `select`, `pause`, `resume`, `permission`, step checks, `complete` |
 | `uninstall` | Remove the project's integration and all of `.trellis/` | `--dry-run`, `-y` |
 
 Init and refresh accept `--claude`, `--codex`, `--cursor`, `--opencode`, `--pi`, `--omp`, `--kiro`, `--dsh`, `--codebuddy`, `--zcode`, and `--antigravity`. OpenCode also accepts `--opencode-version 1|2`.
@@ -21,7 +22,7 @@ For init, `-y` accepts defaults, `-s` skips existing files, and `-f` overwrites 
 
 Creation defaults to inspection only; use `--implement` only when implementation is already authorized. Provide one explicit `--check` for every step.
 
-Use `task` only for work that changes files in ordered steps and needs follow-up. Discussion, read-only checks, and small changes do not need a task. Each record lives at `.trellis/tasks/<task-name>.md`. `context` shows only the current task, permission, current step, and needed check; it does not expand old task content.
+Use `task` for work that changes files in ordered steps and needs follow-up. Discussion, read-only checks, and small changes do not need a task. Each record lives at `.trellis/tasks/<task-name>.md`. `context` shows the current task, permission, step status and required check. When an active task has one remaining step or all steps have passed, the preview also lists the completion conditions. Open the original if they are too long to include in full.
 
 ```bash
 mini-trellis task create --title "callback-retry-adjustment" --goal "Implement the retry rule in the contract" --scope "src/ and related tests" --reference docs/callback-contract.md --done "Relevant tests pass" --step "Check current behavior" --check "Compare code with the contract" --step "Implement and verify" --check "Run relevant tests and confirm they pass"
@@ -30,15 +31,37 @@ mini-trellis task step-start callback-retry-adjustment 1
 mini-trellis task step-complete callback-retry-adjustment 1 --result "Source and contract checked" --passed
 ```
 
-The created task becomes current. Use `step-complete --passed` only after a check actually passes; otherwise record `step-fail`. The `permission` command separately stores whether implementation is allowed and should change to `implement` only after the user clearly authorizes it. If no task is selected or the current task is unclear, use `task list` and ask the user to choose; do not guess from names or timestamps. Completed records stay in place and are not restored automatically.
+Creation selects the task when the session is known. The `permission` command separately stores whether implementation is allowed and should change to `implement` only after the user clearly authorizes it. If no task is selected or the current task is unclear, use `task list` and ask the user to choose. Completed records stay in place and are not restored automatically.
 
-**Uninstall deletes knowledge under `.trellis/`, including spec, research, and journals.** Back up the content first and inspect `uninstall --dry-run`. See [upgrade and removal](upgrade.md).
+`create --check` defines what to verify. Look for `Step status` in `task context`. Use `step-start` to enter `in_progress` before recording a result. Use `step-complete <id> <number> --result "evidence" --passed` for a verified pass or `step-fail <id> <number> --result "reason"` for an observed failure. If the check could not run, report the blocker and leave the step open.
+
+After resuming, check which tools are available this turn. If the shell is unavailable, state what is known and what remains unverified. If the assistant still assumes Bash is unavailable after you restore it, try “Bash is available again. Run only `mini-trellis task context` and `mini-trellis task step-complete --help` to check the current step and flags. Leave progress unchanged.” Use the project's CLI entry point for both commands.
+
+## Find and continue the original
+
+In `mini-trellis doctor --json`, `task-binding` distinguishes a session selection (`bound`), an explicit fallback (`explicit-file`), no selection (`unbound`), no unique session identity (`no-session`) and an unreadable selection (`unverified`). Check `task-recovery` for the path and follow any `hint`. The host's `runtime` reports the latest status, timestamp and character count. When the shared hook suppresses a duplicate and emits zero characters, `lastInjection` retains the time and size of the last nonempty output. Confirm model delivery in the client.
+
+`mini-trellis status` reads existing project records. The rolling 30-day counts use creation times and the last update of completed tasks. Paused steps are counted separately. Journal counts refer to files. Hook status reflects local execution only. The command never selects a task. Unreadable material sets `incomplete` and appears in `warnings` in JSON output.
+
+Repeat `--depends 3=1,2` and `--watch 1=docs/contract.md` as needed on creation. See [day-to-day use](using.md). `doctor` reports task locks and available process information without clearing them.
+
+`mini-trellis task find [goal]` lists managed tasks and Markdown plans under `.trellis/work/` separately. Follow `--offset <next_offset>` for further pages of up to 100 entries. Ordinary plans match by path and first line. A grouped directory contributes only its `task_plan.md`. Review `issues` for gaps in coverage. Use `task context <id-or-path>` to check progress without changing the selection.
+
+Claude Code, Codex and Antigravity use `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID` and `ANTIGRAVITY_CONVERSATION_ID` respectively. With one reliable identity, `task select <id-or-path>` binds a relative path to that session and checkout. `task unselect <id-or-path>` clears only a matching selection. A clear event omits the task and keeps the binding. When identity is missing or ambiguous, specify an ID or path. [AGY agent commands and manual shell commands](agents.md#antigravity) can receive different session information. Unbound AGY sessions and other integrations using the shared hook, OpenCode or Pi reader can also set `MINI_TRELLIS_TASK_FILE` to an absolute path to a managed task in this checkout for the current process.
+
+Ordinary Markdown plans provide read-only previews. Open the original to check any omitted conditions. Only managed tasks store implementation permission.
+
+**Uninstall deletes knowledge under `.trellis/`, including spec, research, tasks, plans and journals.** Back up the content first and inspect `uninstall --dry-run`. See [upgrade and removal](upgrade.md).
 
 ## Memory commands
+
+`mini-trellis mem check [--path relative-path] [--json]` checks local documents without writing. See [search and recall](recall.md) for status marks, duplicates, broken links and rules needing review.
 
 | Command | Reads | Typical use |
 | --- | --- | --- |
 | `mem docs "query" --path <path>` | Project documents within the path, excluding archive/legacy, journals and task records | Read current files without dialogue |
+| `mem recall "query" --source docs` | Project documents including archives and journals | Trace older decisions |
+| `mem recall "query" --source history` | Project conversations only, incompatible with `--path` | Recover original wording |
 | `mem recall "query"` | Project documents and local conversations | Find a decision or rule |
 | `mem read "ref" ["ref" ...]` | Sources referenced by recall | Expand one or more excerpts |
 | `mem list` | Local session metadata | Select a session |
@@ -82,7 +105,9 @@ These are instructions used inside the coding agent, rather than additional `min
 
 | Skill | Use it for |
 | --- | --- |
-| `mini-trellis-remember` | Update the topic and record the session with links and verification |
+| `mini-trellis-plan` | Clarify scope, reuse an original and specify observable results |
+| `mini-trellis-task` | Review progress, resume authorized work and verify evidence |
+| `mini-trellis-remember` | Update the owning topic and record a dated entry when needed |
 | `mini-trellis-update-spec` | Maintain a durable project convention |
 | `mini-trellis-session-insight` | Organize selected conversations or text exports into project documents |
 

@@ -12,6 +12,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { fileSymlink } from "../file-symlink.js";
 import { discoverDocs } from "../../src/mem/docs.js";
 import { excerptAround, queryTerms } from "../../src/mem/lexical.js";
 import {
@@ -43,6 +44,53 @@ afterEach(() => {
 
 const RETRY_RULE =
   "OrbitCallback transient failures allow at most 4 total attempts. Permanent failures allow 1 attempt.";
+
+it("round-trips scoped Chinese paths and rechecks scope and fingerprints on read", () => {
+  const relative = "guides/中文 note.md";
+  write(relative, "# Retry\n" + RETRY_RULE);
+  write("guides/archive/old.md", RETRY_RULE);
+  const options = {
+    cwd: root,
+    query: "OrbitCallback",
+    path: "guides",
+    source: "docs" as const,
+  };
+  const hits = recallMem(options).hits;
+  expect(hits.map((h) => h.path)).toEqual([relative]);
+  const read = () => readMemRefs({ cwd: root, refs: [hits[0].ref] });
+  expect(read().reads[0]?.text).toContain("OrbitCallback");
+  expect(recallMem({ ...options, currentOnly: false }).hits).toHaveLength(2);
+  write(relative, "new policy");
+  expect(read().reads[0]?.changed).toBe(true);
+  fs.renameSync(path.join(root, "guides"), path.join(root, "moved"));
+  expect(read().reads).toHaveLength(0);
+});
+
+it("expands an Antigravity ref in its second workspace only while it belongs there", () => {
+  const other = path.join(root, "other");
+  fs.mkdirSync(path.join(other, ".git"), { recursive: true });
+  const session = {
+    id: "multi",
+    platform: "antigravity" as const,
+    cwd: other,
+    cwds: [other, root],
+    filePath: "synthetic",
+  };
+  vi.mocked(MEM_PLATFORMS.antigravity.list).mockReturnValue([session]);
+  vi.spyOn(MEM_PLATFORMS.antigravity, "extract").mockReturnValue([
+    { role: "assistant", text: RETRY_RULE },
+  ]);
+  const hits = recallMem({
+    cwd: root,
+    query: "OrbitCallback",
+    source: "history",
+  }).hits;
+  expect(hits[0].sessionId).toBe("multi");
+  const read = () => readMemRefs({ cwd: root, refs: [hits[0].ref] });
+  expect(read().reads[0]?.text).toContain("OrbitCallback");
+  session.cwds = [other];
+  expect(read().reads).toHaveLength(0);
+});
 
 it("docs lookup does not enumerate conversations or archived documents", () => {
   write("docs/current.md", "# Retry\n" + RETRY_RULE + "\n[old](../tmp/archive/old.md)");
@@ -955,6 +1003,8 @@ describe("discoverDocs", () => {
       `trellis-alias-${process.pid}-${Date.now()}`,
     );
     try {
+      // Keep the non-Git fixture independent of any initialized ancestor of TEMP.
+      fs.mkdirSync(path.join(actual, ".trellis"));
       fs.mkdirSync(path.join(actual, "docs"));
       fs.writeFileSync(
         path.join(actual, "docs", "guide.md"),
@@ -1365,12 +1415,13 @@ describe("recallMem", () => {
     }
   });
 
-  it("reports the same fault for an external symlink on recall and read", () => {
+  it("reports the same fault for an external symlink on recall and read", ({ skip }) => {
     const outside = fs.mkdtempSync(path.join(os.tmpdir(), "recall-lineage-"));
     try {
       fs.writeFileSync(path.join(outside, "note.md"), "OUTSIDE_SECRET\n");
       fs.mkdirSync(path.join(root, "docs"), { recursive: true });
-      fs.symlinkSync(
+      fileSymlink(
+        skip,
         path.join(outside, "note.md"),
         path.join(root, "docs/alias.md"),
       );
@@ -1582,7 +1633,158 @@ function docRef(rel: string): string {
 }
 
 describe("review regressions: source boundaries and evidence", () => {
-  it("applies ignore and exclusion policy to links, root files and aliases", () => {
+  it.each([
+    ["notes/结论.md", "notes/结论.md"],
+    ["notes/%E7%BB%93%E8%AE%BA.md#scope", "notes/结论.md"],
+    ["notes/结论%201.md", "notes/结论 1.md"],
+    ['<notes/结论 1.md> "evidence"', "notes/结论 1.md"],
+    ["notes/file%23a%2520.mdx", "notes/file#a%20.mdx"],
+  ])(
+    "discovers and rechecks a local Markdown destination %s",
+    (destination, file) => {
+      write("README.md", "[conclusion](" + destination + ")");
+      write(file, "KestrelVerify\n[more](other.md)");
+      write("notes/other.md", "SecondHopReceipt");
+      const result = recallMem({ cwd: root, query: "KestrelVerify" });
+      expect(result.hits.map((hit) => hit.path)).toEqual([file]);
+      const refs = [result.hits[0].ref];
+      expect(readMemRefs({ cwd: root, refs }).reads[0]).toMatchObject({
+        path: file,
+        changed: false,
+      });
+      expect(discoverDocs(root).docs.map((doc) => doc.relPath)).not.toContain(
+        "notes/other.md",
+      );
+      write("README.md", "# Link removed");
+      expect(readMemRefs({ cwd: root, refs }).reads).toEqual([]);
+    },
+  );
+
+  it("keeps invalid, ignored, unrelated and out-of-scope paths out of decoded links", () => {
+    write(".gitignore", "notes/hidden file.md\n");
+    write("notes/hidden file.md", "Ignored");
+    write("notes/other.md", "Unlinked");
+    write(".trellis/work/plan.md", "Task only");
+    write(
+      "README.md",
+      [
+        "[invalid](notes/%FF.md)",
+        "[ignored](notes/hidden%20file.md)",
+        "[other](https%3A%2F%2Fexample.org/notes/other.md)",
+        "[absolute](" + encodeURI(path.join(root, "notes/other.md")) + ")",
+        "[task](%2Etrellis/work/plan.md)",
+        "[invalid](notes/bad%00path.md)",
+        "[valid](notes/real%20file.md)",
+      ].join("\n"),
+    );
+    write("notes/real file.md", "Local");
+    expect(
+      discoverDocs(root)
+        .docs.map((doc) => doc.relPath)
+        .sort(),
+    ).toEqual(["README.md", "notes/real file.md"]);
+  });
+
+  it("rechecks a known document and its one-hop link after unrelated files exhaust discovery", () => {
+    write(
+      "docs/release.md",
+      "# ReleaseLocator\n[receipt](../notes/receipt.md)\n",
+    );
+    write("notes/receipt.md", "# SignedReceipt\nThis decision was accepted.\n");
+    const direct =
+      recallMem({ cwd: root, query: "ReleaseLocator" }).hits[0]?.ref ?? "";
+    const linked =
+      recallMem({ cwd: root, query: "SignedReceipt" }).hits[0]?.ref ?? "";
+    // Earlier v1 refs have no link provenance; validate those via discovery.
+    const legacy = JSON.parse(
+      Buffer.from(linked.slice("doc:v1:".length), "base64url").toString(),
+    ) as Record<string, unknown>;
+    delete legacy.linkedFrom;
+    const oldRef = `doc:v1:${Buffer.from(JSON.stringify(legacy)).toString("base64url")}`;
+    expect(readMemRefs({ cwd: root, refs: [oldRef] }).reads[0]?.path).toBe(
+      "notes/receipt.md",
+    );
+    for (let i = 0; i < 1001; i++)
+      write(`.trellis/research/filler-${i}.md`, "unrelated");
+
+    const expanded = readMemRefs({ cwd: root, refs: [direct, linked] });
+    expect(expanded.reads.map((r) => r.path)).toEqual([
+      "docs/release.md",
+      "notes/receipt.md",
+    ]);
+    expect(expanded.warnings).toEqual([]);
+    const partial = readMemRefs({
+      cwd: root,
+      refs: [oldRef, docRef("docs/gone.md")],
+    });
+    expect(partial.reads).toEqual([]);
+    expect(partial.warnings.map((w) => w.code)).toEqual([
+      "doc-search-incomplete",
+      "ref-scope-unverified",
+      "ref-outside-project",
+    ]);
+
+    write(
+      "docs/release.md",
+      "# ReleaseLocator\nThe receipt link was removed.\n",
+    );
+    const changed = readMemRefs({ cwd: root, refs: [direct, linked] });
+    expect(changed.reads).toMatchObject([
+      { path: "docs/release.md", changed: true, text: "" },
+    ]);
+    write("docs/release.md", "[receipt](../notes/receipt.md)");
+    write(".gitignore", "docs/release.md\n");
+    expect(readMemRefs({ cwd: root, refs: [direct, linked] }).reads).toEqual(
+      [],
+    );
+  });
+
+  it("revalidates surviving direct and linked sources when a recorded alias disappears", ({ skip }) => {
+    write("docs/rule.md", "DirectReceipt");
+    write("notes/rule.md", "LinkedReceipt");
+    fileSymlink(skip, "docs/rule.md", path.join(root, "README.md"));
+    fileSymlink(skip, "../notes/rule.md", path.join(root, "docs/alias.md"));
+    const direct =
+      recallMem({ cwd: root, query: "DirectReceipt" }).hits[0]?.ref ?? "";
+    const linked =
+      recallMem({ cwd: root, query: "LinkedReceipt" }).hits[0]?.ref ?? "";
+    fs.unlinkSync(path.join(root, "README.md"));
+    fs.unlinkSync(path.join(root, "docs/alias.md"));
+    write("README.md", "[receipt](notes/rule.md)");
+    expect(
+      readMemRefs({ cwd: root, refs: [direct, linked] }).reads.map(
+        (r) => r.path,
+      ),
+    ).toEqual(["docs/rule.md", "notes/rule.md"]);
+    write("README.md", "No receipt");
+    expect(readMemRefs({ cwd: root, refs: [linked] }).reads).toEqual([]);
+    fs.unlinkSync(path.join(root, "docs/rule.md"));
+    fileSymlink(skip, "../notes/rule.md", path.join(root, "docs/rule.md"));
+    expect(readMemRefs({ cwd: root, refs: [direct] }).reads[0]).toMatchObject({
+      path: "docs/rule.md",
+      changed: true,
+      text: "",
+    });
+  });
+
+  it("only accepts a recorded edge from a directly admitted seed", () => {
+    write("docs/index.md", "[note](../notes/linked.md)");
+    write("notes/linked.md", "[other](other.md)");
+    write("notes/other.md", "Second-level material");
+    const forged = `doc:v1:${Buffer.from(
+      JSON.stringify({
+        kind: "doc",
+        path: "notes/other.md",
+        linkedFrom: "notes/linked.md",
+        start: 0,
+        end: 1,
+        hash: "0".repeat(24),
+      }),
+    ).toString("base64url")}`;
+    expect(readMemRefs({ cwd: root, refs: [forged] }).reads).toEqual([]);
+  });
+
+  it("applies ignore and exclusion policy to links and root files", () => {
     write(".gitignore", "docs/private.md\nCLAUDE.md\n");
     write("docs/private.md", "secret notes");
     write("CLAUDE.md", "ignored root");
@@ -1592,7 +1794,17 @@ describe("review regressions: source boundaries and evidence", () => {
       "README_CN.md",
       "[private](docs/private.md) [dep](node_modules/pkg/README.md) [hidden](.hidden/note.md)",
     );
-    fs.symlinkSync(
+    expect(discoverDocs(root).docs.map((d) => d.relPath)).toEqual([
+      "README_CN.md",
+    ]);
+  });
+
+  it("excludes an alias to a Git-ignored source", ({ skip }) => {
+    write(".gitignore", "docs/private.md\n");
+    write("docs/private.md", "secret notes");
+    write("README_CN.md", "[private](docs/alias.md)");
+    fileSymlink(
+      skip,
       path.join(root, "docs/private.md"),
       path.join(root, "docs/alias.md"),
     );
@@ -1601,27 +1813,37 @@ describe("review regressions: source boundaries and evidence", () => {
     ]);
   });
 
-  it("rejects external symlinks and arbitrary files through versioned read refs", () => {
+  it("rejects arbitrary files through versioned read refs", () => {
+    write(".env", "SYNTHETIC_ENV");
+    const result = readMemRefs({
+      cwd: root,
+      refs: [docRef(".env"), docRef("../note.md")],
+    });
+    expect(result.reads).toEqual([]);
+    expect(result.warnings).toHaveLength(2);
+  });
+
+  it("rejects external symlinks through versioned read refs", ({ skip }) => {
     const outside = fs.mkdtempSync(path.join(os.tmpdir(), "recall-outside-"));
     try {
       fs.writeFileSync(path.join(outside, "note.md"), "outside");
-      write(".env", "SYNTHETIC_ENV");
-      fs.symlinkSync(
+      fileSymlink(
+        skip,
         path.join(outside, "note.md"),
         path.join(root, "README.md"),
       );
       const result = readMemRefs({
         cwd: root,
-        refs: [docRef("README.md"), docRef(".env"), docRef("../note.md")],
+        refs: [docRef("README.md")],
       });
       expect(result.reads).toEqual([]);
-      expect(result.warnings).toHaveLength(3);
+      expect(result.warnings).toHaveLength(1);
     } finally {
       fs.rmSync(outside, { recursive: true, force: true });
     }
   });
 
-  it("rejects a previously discovered file replaced by an external symlink", () => {
+  it("rejects a previously discovered file replaced by an external symlink", ({ skip }) => {
     write("docs/rule.md", "approved refund");
     const ref =
       recallMem({ cwd: root, query: "approved refund" }).hits[0]?.ref ?? "";
@@ -1631,7 +1853,8 @@ describe("review regressions: source boundaries and evidence", () => {
     try {
       fs.writeFileSync(path.join(outside, "note.md"), "outside");
       fs.unlinkSync(path.join(root, "docs/rule.md"));
-      fs.symlinkSync(
+      fileSymlink(
+        skip,
         path.join(outside, "note.md"),
         path.join(root, "docs/rule.md"),
       );

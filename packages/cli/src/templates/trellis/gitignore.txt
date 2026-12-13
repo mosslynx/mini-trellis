@@ -1,7 +1,7 @@
 # Developer identity (local only)
 .developer
 
-# Explicit local task selection
+# Legacy selection retained for explicit confirmation
 .current-task
 
 # Session/window scoped runtime state

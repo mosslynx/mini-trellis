@@ -77,6 +77,8 @@ function bumpPrerelease(current, preid) {
 }
 
 export function computeNext(current, type) {
+  if (current.includes("-local"))
+    fail("Local build. Set the next -local version explicitly in both package manifests.");
   const v = parseVersion(current);
   switch (type) {
     case "patch":
@@ -127,6 +129,6 @@ function main() {
   process.stdout.write(next + "\n");
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1])) {
   main();
 }

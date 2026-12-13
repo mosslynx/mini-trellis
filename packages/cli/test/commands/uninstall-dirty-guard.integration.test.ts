@@ -38,7 +38,7 @@ function has(cmd: string, args: string[]): boolean {
     return false;
   }
 }
-const canRun = has("git", ["--version"]) && has("python3", ["--version"]);
+const canRun = has("git", ["--version"]) && has(process.platform==="win32"?"python":"python3", ["--version"]);
 
 // eslint-disable-next-line @typescript-eslint/no-empty-function
 const noop = () => {};
@@ -88,6 +88,95 @@ describe.skipIf(!canRun)("uninstall uncommitted-data guard", () => {
 
     const dirty = collectUncommittedTrellisData(tmpDir);
     expect(dirty.some((p) => p.includes("spec/my-rules.md"))).toBe(true);
+  });
+
+  it.each([false, true])(
+    "protects a new native plan even when ignored (%s)",
+    (ignored) => {
+      git(tmpDir, "add", "-A");
+      git(tmpDir, "commit", "-q", "-m", "installed");
+      if (ignored)
+        fs.appendFileSync(path.join(tmpDir, ".gitignore"), "\n.trellis/\n");
+      const work = path.join(tmpDir, ".trellis/work");
+      fs.mkdirSync(work);
+      fs.writeFileSync(path.join(work, "only-copy.md"), "# Original plan\n");
+      expect(
+        collectUncommittedTrellisData(tmpDir).some((rel) =>
+          rel.startsWith(".trellis/work/"),
+        ),
+      ).toBe(true);
+    },
+  );
+
+  it("finds the only native plan when the whole untracked .trellis directory is ignored", () => {
+    const project = fs.mkdtempSync(path.join(tmpDir, "ignored-"));
+    git(project, "init", "-q");
+    fs.writeFileSync(path.join(project, ".gitignore"), ".trellis/\n");
+    const rel = ".trellis/work/支付一/findings.md";
+    fs.mkdirSync(path.dirname(path.join(project, rel)), { recursive: true });
+    fs.writeFileSync(path.join(project, rel), "# 支付\n");
+    expect(collectUncommittedTrellisData(project)).toContain(rel);
+  });
+
+  it("protects ignored in-place material without a session binding and skips exact starter files", async () => {
+    const project = fs.mkdtempSync(path.join(tmpDir, "in-place-"));
+    git(project, "init", "-q");
+    vi.mocked(process.cwd).mockReturnValue(project);
+    fs.writeFileSync(path.join(project, ".gitignore"), ".trellis/\n");
+    await init({ yes: true, codex: true, force: true });
+    const originals = [
+      ".trellis/research/current.md",
+      ".trellis/drafts/已选 计划.MD",
+      "docs/outside.md",
+    ];
+    for (const rel of originals) {
+      fs.mkdirSync(path.dirname(path.join(project, rel)), { recursive: true });
+      fs.writeFileSync(path.join(project, rel), "user-owned");
+    }
+    const dirty = collectUncommittedTrellisData(project);
+    expect(dirty).toEqual(expect.arrayContaining(originals.slice(0, 2)));
+    expect(dirty).not.toContain("docs/outside.md");
+    expect(dirty).not.toContain(".trellis/research/README.md");
+    fs.appendFileSync(
+      path.join(project, ".trellis/research/README.md"),
+      "local rule",
+    );
+    expect(collectUncommittedTrellisData(project)).toContain(
+      ".trellis/research/README.md",
+    );
+    vi.spyOn(process, "exit").mockImplementation(((code?: number) => {
+      throw new Error(`process.exit(${code})`);
+    }) as never);
+    await expect(uninstall({ yes: true })).rejects.toThrow("process.exit(1)");
+    for (const rel of originals)
+      expect(fs.readFileSync(path.join(project, rel), "utf8")).toBe(
+        "user-owned",
+      );
+  });
+
+  it.each(["tasks/old.md", "tasks/receipt.bin", "index.md"])(
+    "protects ignored local data %s",
+    (name) => {
+      fs.appendFileSync(path.join(tmpDir, ".gitignore"), "\n.trellis/\n");
+      const rel = ".trellis/" + name;
+      fs.mkdirSync(path.dirname(path.join(tmpDir, rel)), { recursive: true });
+      fs.writeFileSync(path.join(tmpDir, rel), "local");
+      expect(collectUncommittedTrellisData(tmpDir)).toContain(rel);
+    },
+  );
+
+  it("protects an in-place plan even without Git metadata", () => {
+    const project = fs.mkdtempSync(path.join(os.tmpdir(), "non-git-plan-"));
+    try {
+      const dir = path.join(project, ".trellis", "retained");
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "scope.md"), "only copy");
+      expect(collectUncommittedTrellisData(project)).toContain(
+        ".trellis/retained/scope.md",
+      );
+    } finally {
+      fs.rmSync(project, { recursive: true, force: true });
+    }
   });
 
   it("reports nothing once the .trellis tree is committed", () => {

@@ -1,3 +1,4 @@
+import { taskInventory } from "./task.js";
 import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
@@ -79,6 +80,10 @@ export interface RefreshReport {
   ok: boolean;
   platforms: AITool[];
   items: RefreshItem[];
+  tasks?: ReturnType<typeof taskInventory> & {
+    installedFormats: string[] | null;
+    targetFormats: string[];
+  };
   opencodeVersion?: "1" | "2";
 }
 
@@ -317,6 +322,11 @@ export function buildRefreshPlan(
   });
 
   return {
+    tasks: {
+      ...taskInventory(cwd),
+      installedFormats: manifest.taskFormats ?? null,
+      targetFormats: ["task-v1", "markdown-plan"],
+    },
     ok: items.every((item) => item.action !== "conflict"),
     platforms,
     items,
@@ -326,7 +336,53 @@ export function buildRefreshPlan(
   };
 }
 
+// Keep task originals and runtime bindings out of both the write set and rollback.
 function applyRefresh(cwd: string, report: RefreshReport): void {
+  const paths = [
+    ...report.items.filter((i) => i.action !== "unchanged").map((i) => i.path),
+    MANIFEST_PATH,
+  ];
+  const before = paths.map((relative) => {
+    const file = assertSafeManagedPath(fs.realpathSync(cwd), relative, {
+      followLeaf: true,
+    });
+    return {
+      file,
+      original: fs.existsSync(file)
+        ? { data: fs.readFileSync(file), mode: fs.statSync(file).mode }
+        : null,
+    };
+  });
+  try {
+    writeRefresh(cwd, report);
+  } catch (error) {
+    const failures: unknown[] = [];
+    for (const { file, original } of before.reverse()) {
+      try {
+        if (!original) fs.rmSync(file, { force: true });
+        else if (
+          !fs.existsSync(file) ||
+          !fs.readFileSync(file).equals(original.data) ||
+          fs.statSync(file).mode !== original.mode
+        ) {
+          fs.mkdirSync(path.dirname(file), { recursive: true });
+          writeFileAtomic(file, original.data);
+          fs.chmodSync(file, original.mode);
+        }
+      } catch (restoreError) {
+        failures.push(restoreError);
+      }
+    }
+    if (failures.length)
+      throw new AggregateError(
+        [error, ...failures],
+        "Refresh failed and rollback was incomplete. Inspect managed files before retrying.",
+      );
+    throw error;
+  }
+}
+
+function writeRefresh(cwd: string, report: RefreshReport): void {
   const templates = collectTrellisScriptTemplates();
   addPlatformTemplates(templates, report.platforms, {
     opencodeVersion: report.opencodeVersion,
@@ -397,6 +453,18 @@ function finishRefresh(
     console.log(JSON.stringify(report, null, 2));
   } else {
     console.log(chalk.bold("mini-trellis refresh\n"));
+    if (report.tasks) {
+      const t = report.tasks;
+      console.log(
+        `Tasks: ${t.managed} readable v1, ${t.plans} plan candidates. Formats: ${t.installedFormats?.join(", ") ?? "unknown"} -> ${t.targetFormats.join(", ")}.`,
+      );
+      if (t.legacy)
+        console.log(
+          `Legacy selection ${t.legacy} needs confirmation. Use task select ${t.legacy} in the intended session.`,
+        );
+      for (const issue of t.issues)
+        console.warn("Incomplete task inventory: " + issue);
+    }
     if (report.platforms.length === 0)
       console.log(chalk.yellow("No configured platforms found."));
     for (const item of report.items) {

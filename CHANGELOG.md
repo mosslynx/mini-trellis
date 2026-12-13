@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.5.0-local — 2026-12-13
+
+- Restores the selected task per conversation in Codex, Claude Code and Antigravity. AGY refreshes changed tasks on resume and skips duplicate rendering when inputs are unchanged.
+- Tracks step dependencies, watched files and concurrent edits. Keeps existing Markdown plans in place and separates permission from progress.
+- Adds `status`, `mem check`, task-aware document ranking and clearer `doctor` reports with recovery hints and hook output history.
+- Protects local builds from accidental npm release and preserves the source-based upgrade path.
+
+See the [v0.5.0-local release notes](docs/releases/v0.5.0-local.md).
+
 ## v0.4.1
 
 - Adds Google Antigravity project memory with shared skills, a SessionStart entry, and `--antigravity` for init and refresh.

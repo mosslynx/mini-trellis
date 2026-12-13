@@ -9,6 +9,7 @@ const MANIFEST_VERSION = 1;
 export interface MiniTrellisManifest {
   version: number;
   antigravityCommandHash?: string;
+  taskFormats?: string[];
   files: Record<string, string>;
 }
 
@@ -37,6 +38,13 @@ export function readManifest(cwd: string): MiniTrellisManifest {
       return {
         version: MANIFEST_VERSION,
         files: { ...parsed.files },
+        ...(Array.isArray(parsed.taskFormats)
+          ? {
+              taskFormats: parsed.taskFormats.filter(
+                (x): x is string => typeof x === "string",
+              ),
+            }
+          : {}),
         ...(typeof parsed.antigravityCommandHash === "string"
           ? { antigravityCommandHash: parsed.antigravityCommandHash }
           : {}),
@@ -70,6 +78,19 @@ export function updateManifestForTemplates(
   for (const [relative, content] of templates) {
     const actual = hashFile(path.join(cwd, ...relative.split("/")));
     if (actual === hashContent(content)) manifest.files[relative] = actual;
+  }
+  const readers = [
+    [".trellis/scripts/task-record.cjs", "task-v1"],
+    [".trellis/scripts/task_record.py", "markdown-plan"],
+  ];
+  if (readers.every(([file]) => templates.has(file))) {
+    manifest.taskFormats = readers
+      .filter(
+        ([file]) =>
+          hashFile(path.join(cwd, file)) ===
+          hashContent(templates.get(file) ?? ""),
+      )
+      .map(([, format]) => format);
   }
   writeManifest(cwd, manifest);
   return manifest;

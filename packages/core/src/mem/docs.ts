@@ -27,6 +27,8 @@ const MAX_FILES = 1000;
 const MAX_LINK_EXPANSIONS = 200;
 export const MAX_FILE_BYTES = 1_000_000;
 const MAX_SCAN_DEPTH = 8;
+const ROOT_README = /^README.*\.md$/i;
+const KNOWLEDGE_PATH = /^\.trellis\/(spec|research|workspace)\//;
 const MAX_ENTRIES = 10_000;
 const MAX_SCAN_MS = 5000;
 
@@ -49,7 +51,13 @@ const EXCLUDED_DIRS = new Set([
 /** File names that look like secrets. Never read, even inside `.trellis`. */
 const SECRET_NAMES = /(?:^|.*\.)(?:env|pem|key|crt|p12|pfx|keystore)$/i;
 
-export interface DiscoveredDoc {
+/** Optional routes for documents reached through a symlink or a Markdown link. */
+export interface DocRoute {
+  alias?: string;
+  linkedFrom?: string;
+}
+
+export interface DiscoveredDoc extends DocRoute {
   /** Absolute path. */
   filePath: string;
   /** Path relative to the project root, posix separators. */
@@ -60,6 +68,13 @@ export interface DiscoveredDoc {
   archived: boolean;
   /** Byte size, capped at what was actually read. */
   bytes: number;
+}
+
+export interface DocSources {
+  root: string;
+  find(rel: string, route?: DocRoute): DiscoveredDoc | undefined;
+  /** Paths whose only remaining admission route required incomplete discovery. */
+  unverified?: ReadonlySet<string>;
 }
 
 export interface DocDiscovery {
@@ -112,8 +127,16 @@ export function resolveProjectRoot(start: string): {
     } catch {
       // No initialized project at this level.
     }
-    if (current === gitRoot || fs.existsSync(path.join(current, ".git"))) {
-      return { root: current, git: gitRoot !== undefined };
+    if (current === gitRoot) return { root: current, git: true };
+    const marker = path.join(current, ".git");
+    if (fs.existsSync(marker)) {
+      // An empty .git mount is a boundary, but contains no repository.
+      const repo = fs.statSync(marker, { throwIfNoEntry: false });
+      const root =
+        repo?.isFile() || fs.existsSync(path.join(marker, "HEAD"))
+          ? current
+          : realStart;
+      return { root, git: gitRoot !== undefined };
     }
     const parent = path.dirname(current);
     if (parent === current) return { root: realStart, git: false };
@@ -135,7 +158,7 @@ function gitIgnoreChecker(
   const cache = new Map<string, boolean>();
   const prime = (rels: string[]): void => {
     if (!git) return;
-    const pending = [...new Set(rels)].filter(rel => !cache.has(rel));
+    const pending = [...new Set(rels)].filter((rel) => !cache.has(rel));
     if (!pending.length) return;
     try {
       const res = spawnSync("git", ["check-ignore", "--stdin", "-z"], {
@@ -151,7 +174,7 @@ function gitIgnoreChecker(
       const ignored = new Set(res.stdout.split("\0"));
       for (const rel of pending) cache.set(rel, ignored.has(rel));
     } catch {
-      if (!warnings.some(w => w.code === "doc-ignore-unavailable")) {
+      if (!warnings.some((w) => w.code === "doc-ignore-unavailable")) {
         warnings.push({
           code: "doc-ignore-unavailable",
           message: "Git ignore check failed; ordinary source skipped",
@@ -160,10 +183,13 @@ function gitIgnoreChecker(
       for (const rel of pending) cache.set(rel, true);
     }
   };
-  return Object.assign((rel: string): boolean => {
-    prime([rel]);
-    return cache.get(rel) ?? false;
-  }, { prime });
+  return Object.assign(
+    (rel: string): boolean => {
+      prime([rel]);
+      return cache.get(rel) ?? false;
+    },
+    { prime },
+  );
 }
 
 function isSecret(name: string): boolean {
@@ -186,6 +212,15 @@ export function allowedDocPath(root: string, abs: string): string | undefined {
   if (rel === ".." || rel.startsWith("../") || path.isAbsolute(rel))
     return undefined;
   const parts = rel.split("/");
+  let parent = root;
+  for (const segment of parts.slice(0, -1)) {
+    parent = path.join(parent, segment);
+    if (
+      fs.existsSync(path.join(parent, ".git")) ||
+      fs.existsSync(path.join(parent, ".trellis"))
+    )
+      return undefined;
+  }
   const knowledge =
     parts[0] === ".trellis" &&
     ["spec", "research", "workspace"].includes(parts[1] ?? "");
@@ -258,6 +293,7 @@ export function readDocText(
 
 interface ScanState {
   currentOnly?: boolean;
+  scope?: string;
   root: string;
   ignored: IgnoreChecker;
   docs: DiscoveredDoc[];
@@ -267,32 +303,20 @@ interface ScanState {
   entries: number;
   deadline: number;
   directories: Set<string>;
-  depthSkipped: {dir: string; bypassIgnore: boolean}[];
+  depthSkipped: { dir: string; bypassIgnore: boolean }[];
 }
 
-function eligibleDocPath(state: ScanState, abs: string): string | undefined {
-  const real = allowedDocPath(state.root, abs);
-  if (!real) return undefined;
-  const relative = relPosix(state.root, real);
-  if (state.currentOnly && isHistoricalPath(relative)) return undefined;
-  const knowledge = /^\.trellis\/(spec|research|workspace)\//.test(relative);
-  if (!knowledge && state.ignored(relative)) return undefined;
-  if (state.seen.has(real)) return undefined;
-  return real;
-}
-
-function consider(
-  state: ScanState,
+function inspectDoc(
+  root: string,
   abs: string,
   origin: DiscoveredDoc["origin"],
-): void {
-  if (Date.now() > state.deadline || state.docs.length >= MAX_FILES) {
-    state.truncated = true;
-    return;
-  }
-  const real = eligibleDocPath(state, abs);
+  ignored: IgnoreChecker,
+  warnings: MemWarning[],
+  real = allowedDocPath(root, abs),
+): DiscoveredDoc | undefined {
   if (!real) return;
-
+  const rel = relPosix(root, real);
+  if (!KNOWLEDGE_PATH.test(rel) && ignored(rel)) return;
   let bytes = 0;
   try {
     const stat = fs.statSync(real);
@@ -302,36 +326,88 @@ function consider(
     return;
   }
   if (bytes > MAX_FILE_BYTES) {
-    state.warnings.push({
+    warnings.push({
       code: "doc-too-large",
-      message: `${relPosix(state.root, real)} exceeds ${MAX_FILE_BYTES} bytes and was skipped`,
+      message: `${rel} exceeds ${MAX_FILE_BYTES} bytes and was skipped`,
     });
     return;
   }
 
-  state.seen.add(real);
-  const rel = relPosix(state.root, real);
-  state.docs.push({
+  return {
+    ...(abs !== real ? { alias: relPosix(root, abs) } : {}),
     filePath: real,
     relPath: rel,
     origin,
-    archived:
-      rel.startsWith(".trellis/research/archive/") ||
-      /^\.trellis\/research\/(?:[^/]+\/)+legacy\//.test(rel),
+    archived: /(^|\/)(archive|legacy)(\/|$)/i.test(rel),
     bytes,
-  });
+  };
+}
+
+function eligibleDocPath(state: ScanState, abs: string): string | undefined {
+  const real = allowedDocPath(state.root, abs);
+  if (!real) return undefined;
+  const relative = relPosix(state.root, real);
+  if (state.currentOnly && isHistoricalPath(relative)) return undefined;
+  if (
+    state.scope &&
+    real !== state.scope &&
+    !real.startsWith(state.scope + path.sep)
+  )
+    return undefined;
+  const knowledge = KNOWLEDGE_PATH.test(relative);
+  if (!knowledge && state.ignored(relative)) return undefined;
+  if (state.seen.has(real)) return undefined;
+  return real;
+}
+
+function consider(
+  state: ScanState,
+  abs: string,
+  origin: DiscoveredDoc["origin"],
+  linkedFrom?: string,
+): void {
+  if (Date.now() > state.deadline || state.docs.length >= MAX_FILES) {
+    state.truncated = true;
+    return;
+  }
+  const real = eligibleDocPath(state, abs);
+  if (!real) return;
+  const doc = inspectDoc(
+    state.root,
+    abs,
+    origin,
+    state.ignored,
+    state.warnings,
+    real,
+  );
+  if (!doc) return;
+  if (linkedFrom) doc.linkedFrom = linkedFrom;
+  state.seen.add(doc.filePath);
+  state.docs.push(doc);
 }
 
 function isScanEntry(entry: fs.Dirent): boolean {
-  return entry.isDirectory() || entry.isSymbolicLink() ||
-    (entry.isFile() && MARKDOWN_EXT.has(path.extname(entry.name).toLowerCase()));
+  return (
+    entry.isDirectory() ||
+    entry.isSymbolicLink() ||
+    (entry.isFile() && MARKDOWN_EXT.has(path.extname(entry.name).toLowerCase()))
+  );
 }
 
-function readScanEntries(state: ScanState, dir: string, bypassIgnore: boolean): fs.Dirent[] {
-  const entries = fs.readdirSync(dir, { withFileTypes: true }).filter(isScanEntry);
+function readScanEntries(
+  state: ScanState,
+  dir: string,
+  bypassIgnore: boolean,
+): fs.Dirent[] {
+  const entries = fs
+    .readdirSync(dir, { withFileTypes: true })
+    .filter(isScanEntry);
   if (!bypassIgnore) {
-    state.ignored.prime(entries.slice(0, Math.max(0, MAX_ENTRIES - state.entries))
-      .map(entry => relPosix(state.root, path.join(dir, entry.name))));
+    state.ignored.prime(
+      entries
+        .slice(0, Math.max(0, MAX_ENTRIES - state.entries))
+        .map((entry) => relPosix(state.root, path.join(dir, entry.name))),
+    );
   }
   return entries;
 }
@@ -412,7 +488,7 @@ function walk(
   if (state.truncated) return;
   if (depth > MAX_SCAN_DEPTH) {
     // Check for omissions after scanning shallower paths and expanding links.
-    state.depthSkipped.push({dir, bypassIgnore});
+    state.depthSkipped.push({ dir, bypassIgnore });
     return;
   }
   let entries: fs.Dirent[];
@@ -478,7 +554,33 @@ function walk(
   }
 }
 
-const LINK_RE = /\[[^\]]*\]\(([^)\s]+)\)/g;
+const LINK_RE =
+  /\[[^\]\n]*\]\([ \t]*(?:<([^<>\r\n]+)>|([^<>\s)]+))(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'))?[ \t]*\)/g;
+
+/** Extract the same project-local Markdown edges for discovery and ref validation. */
+export function* linkedPaths(
+  root: string,
+  file: string,
+  text: string,
+): Generator<string> {
+  for (const match of text.matchAll(LINK_RE)) {
+    // Split before decoding so a literal %23 in a filename survives.
+    const raw = (match[1] ?? match[2]).split(/[?#]/, 1)[0];
+    if (!raw) continue;
+    let target: string;
+    try {
+      target = decodeURIComponent(raw);
+    } catch {
+      continue; // A malformed escape invalidates only this destination.
+    }
+    if (/^(?:[a-z][a-z\d+.-]*:|[/\\])/i.test(target) || target.includes("\0"))
+      continue;
+    if (!MARKDOWN_EXT.has(path.extname(target).toLowerCase())) continue;
+    const resolved = path.resolve(path.dirname(file), target);
+    const rel = path.relative(root, resolved);
+    if (!rel.startsWith("..") && !path.isAbsolute(rel)) yield resolved;
+  }
+}
 
 /** One bounded level of in-repo relative Markdown links. */
 function expandLinks(state: ScanState): void {
@@ -495,41 +597,170 @@ function expandLinks(state: ScanState): void {
     }
     const text = readDocText(state.root, doc.filePath, state.warnings);
     if (text === undefined) continue;
-    for (const match of text.matchAll(LINK_RE)) {
+    for (const resolved of linkedPaths(state.root, doc.filePath, text)) {
       if (expansions >= MAX_LINK_EXPANSIONS || Date.now() > state.deadline) {
         state.truncated = true;
         break;
       }
-      const raw = match[1];
-      if (!raw || raw.includes("://") || raw.startsWith("#")) continue;
-      const target = raw.split("#")[0];
-      if (!target) continue;
-      if (!MARKDOWN_EXT.has(path.extname(target).toLowerCase())) continue;
-      const resolved = path.resolve(path.dirname(doc.filePath), target);
       if (state.seen.has(resolved)) continue;
-      const rel = path.relative(state.root, resolved);
-      if (rel.startsWith("..") || path.isAbsolute(rel)) continue;
       if (!fs.existsSync(resolved)) continue;
       expansions += 1;
-      consider(state, resolved, "link");
+      consider(state, resolved, "link", doc.alias ?? doc.relPath);
     }
   }
 }
 
+/** Check the route the ordinary walker could take, without listing its siblings. */
+function directSource(
+  root: string,
+  rel: string,
+  ignored: IgnoreChecker,
+): DiscoveredDoc["origin"] | undefined {
+  if (relPosix(root, path.resolve(root, rel)) !== rel) return;
+  const parts = rel.split("/");
+  if (parts.length === 1) {
+    if (ROOT_README.test(rel) || rel === "AGENTS.md" || rel === "CLAUDE.md")
+      return "root";
+    return;
+  }
+  if (!MARKDOWN_EXT.has(path.extname(rel).toLowerCase())) return;
+  const knowledge = KNOWLEDGE_PATH.test(rel);
+  if (!knowledge && parts[0] !== "doc" && parts[0] !== "docs") return;
+  const base = knowledge ? 2 : 1;
+  if (parts.length - base > MAX_SCAN_DEPTH) return;
+
+  // walk checks each traversed directory, including the scan root's real path.
+  // An alias must not leave the project and later re-enter through another link.
+  for (let i = base; i < parts.length; i++) {
+    const dir = parts.slice(0, i).join("/");
+    const name = path.basename(dir);
+    if (
+      EXCLUDED_DIRS.has(name) ||
+      (name.startsWith(".") && name !== ".trellis")
+    )
+      return;
+    try {
+      const relative = relPosix(root, fs.realpathSync(path.join(root, dir)));
+      if (
+        relative === ".." ||
+        relative.startsWith("../") ||
+        path.isAbsolute(relative)
+      )
+        return;
+    } catch {
+      return;
+    }
+    if (!knowledge && i > base && ignored(dir)) return;
+  }
+  if (!knowledge && ignored(rel)) return;
+  return knowledge ? "trellis" : "docs";
+}
+
+/** Validate a recorded location against today's sources. Older indirect refs
+ * without a usable route can use an existing scan or bounded discovery. */
+export function locateDocRefs(
+  root: string,
+  git: boolean,
+  warnings: MemWarning[],
+  discovery?: DocDiscovery,
+  currentOnly = false,
+): DocSources {
+  const ignored = gitIgnoreChecker(root, git, warnings);
+  const unverified = new Set<string>();
+  let legacy = discovery;
+  function seedLinksTo(seed: string, abs: string): boolean {
+    const origin = directSource(root, seed, ignored);
+    if (!origin) return false;
+    const from = inspectDoc(
+      root,
+      path.join(root, seed),
+      origin,
+      ignored,
+      warnings,
+    );
+    if (
+      !from ||
+      (currentOnly &&
+        (isHistoricalPath(seed) || isHistoricalPath(from.relPath)))
+    )
+      return false;
+    const text = readDocText(root, from.filePath, warnings);
+    if (text === undefined) return false;
+    for (const linked of linkedPaths(root, from.filePath, text)) {
+      if (linked === abs) return true;
+    }
+    return false;
+  }
+  function find(rel: string, route: DocRoute = {}): DiscoveredDoc | undefined {
+    const target = path.resolve(root, rel);
+    if (
+      relPosix(root, target) !== rel ||
+      rel.startsWith("../") ||
+      path.isAbsolute(rel)
+    )
+      return;
+    const doc = inspectDoc(root, target, "link", ignored, warnings);
+    if (
+      !doc ||
+      (currentOnly && (isHistoricalPath(rel) || isHistoricalPath(doc.relPath)))
+    )
+      return;
+    const direct =
+      directSource(root, rel, ignored) ??
+      (doc.alias ? directSource(root, doc.relPath, ignored) : undefined);
+    if (direct) return { ...doc, origin: direct };
+
+    // Discovery emits canonical paths. Keep the lexical spelling when it was
+    // a symlink so a previously valid route can be checked without a scan.
+    const source = route.alias ?? rel;
+    const abs = path.resolve(root, source);
+    if (
+      relPosix(root, abs) === source &&
+      !source.startsWith("../") &&
+      (abs === target || allowedDocPath(root, abs) === doc.filePath)
+    ) {
+      const aliasOrigin = route.alias && directSource(root, source, ignored);
+      if (aliasOrigin) return { ...doc, origin: aliasOrigin };
+      if (route.linkedFrom && seedLinksTo(route.linkedFrom, abs)) return doc;
+    }
+    // A legacy ref has no recorded edge. A different current seed may also
+    // admit the same document after its original edge moves.
+    if (!legacy) {
+      legacy = discoverDocs(root, { currentOnly });
+      warnings.push(...legacy.warnings);
+    }
+    const found = legacy.docs.find((item) => item.filePath === doc.filePath);
+    if (
+      !found &&
+      legacy.warnings.some((w) => w.code === "doc-search-incomplete")
+    ) {
+      unverified.add(rel);
+    }
+    return found;
+  }
+  return { root, find, unverified };
+}
+
 function isHistoricalPath(relative: string): boolean {
-  return /(^|\/)(archive|legacy)(\/|$)/i.test(relative) ||
-    /^\.trellis\/(workspace|tasks)(\/|$)/.test(relative);
+  return (
+    /(^|\/)(archive|legacy)(\/|$)/i.test(relative) ||
+    /^\.trellis\/(workspace|tasks|work)(\/|$)/.test(relative)
+  );
 }
 
 function isScanIncomplete(state: ScanState): boolean {
-  const depthLimited = state.depthSkipped.some(({dir, bypassIgnore}) =>
-    !state.truncated && hasSkippedMarkdown(state, dir, bypassIgnore),
+  const depthLimited = state.depthSkipped.some(
+    ({ dir, bypassIgnore }) =>
+      !state.truncated && hasSkippedMarkdown(state, dir, bypassIgnore),
   );
   return state.truncated || depthLimited;
 }
 
 /** Discover the documents recall can search, starting from `start`. */
-export function discoverDocs(start: string, options: {currentOnly?: boolean; path?: string} = {}): DocDiscovery {
+export function discoverDocs(
+  start: string,
+  options: { currentOnly?: boolean; path?: string } = {},
+): DocDiscovery {
   const { root, git } = resolveProjectRoot(start);
   const warnings: MemWarning[] = [];
   const state: ScanState = {
@@ -547,18 +778,44 @@ export function discoverDocs(start: string, options: {currentOnly?: boolean; pat
   };
 
   if (options.path !== undefined) {
+    if (
+      !options.path.trim() ||
+      path.isAbsolute(options.path) ||
+      path.win32.isAbsolute(options.path) ||
+      options.path.includes("\0")
+    )
+      throw new Error(
+        "Document path must be relative and stay within the project.",
+      );
     const absolute = path.resolve(root, options.path);
     const relative = path.relative(root, absolute);
-    if (relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative)) throw new Error("Document path must stay within the project.");
-    if (!fs.existsSync(absolute)) throw new Error("Document path does not exist: " + options.path);
-    if (fs.statSync(absolute).isDirectory()) walk(state, absolute, "docs", 1, false);
+    if (
+      relative === ".." ||
+      relative.startsWith(".." + path.sep) ||
+      path.isAbsolute(relative)
+    )
+      throw new Error("Document path must stay within the project.");
+    if (!fs.existsSync(absolute))
+      throw new Error("Document path does not exist: " + options.path);
+    state.scope = fs.realpathSync(absolute);
+    const scoped = relPosix(root, state.scope);
+    if (scoped === ".." || scoped.startsWith("../") || path.isAbsolute(scoped))
+      throw new Error("Document path must stay within the project.");
+    if (fs.statSync(absolute).isDirectory())
+      walk(state, absolute, "docs", 1, KNOWLEDGE_PATH.test(scoped + "/"));
     else consider(state, absolute, "docs");
-    if (isScanIncomplete(state)) warnings.push({code: "doc-search-incomplete", message: "Document discovery reached its limit."});
-    return {root, git, docs: state.docs, warnings};
+    if (isScanIncomplete(state))
+      warnings.push({
+        code: "doc-search-incomplete",
+        message: "Document discovery reached its limit.",
+      });
+    return { root, git, docs: state.docs, warnings };
   }
 
   const trellis = path.join(root, ".trellis");
-  for (const sub of ["spec", "research", "workspace"]) {
+  for (const sub of options.currentOnly
+    ? ["spec", "research"]
+    : ["spec", "research", "workspace"]) {
     const dir = path.join(trellis, sub);
     if (fs.existsSync(dir)) walk(state, dir, "trellis", 1, true);
   }

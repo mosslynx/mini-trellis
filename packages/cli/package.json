@@ -1,14 +1,14 @@
 {
   "name": "mini-trellis",
-  "version": "0.4.4-local",
+  "version": "0.5.0-local",
   "description": "Minimal memory layer for AI coding agents: spec, research, journal, and cross-session recall.",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Tiger-zzZ/mini-trellis.git"
+    "url": "git+https://github.com/mosslynx/mini-trellis.git"
   },
-  "homepage": "https://github.com/Tiger-zzZ/mini-trellis#readme",
+  "homepage": "https://github.com/mosslynx/mini-trellis#readme",
   "bugs": {
-    "url": "https://github.com/Tiger-zzZ/mini-trellis/issues"
+    "url": "https://github.com/mosslynx/mini-trellis/issues"
   },
   "type": "module",
   "main": "./dist/index.js",
@@ -35,7 +35,7 @@
     "typecheck": "tsc --noEmit",
     "lint:py": "basedpyright",
     "lint:all": "pnpm lint && pnpm lint:py",
-    "prepublishOnly": "pnpm test && pnpm run build && cp ../../README.md ../../LICENSE ../../COPYRIGHT ."
+    "prepublishOnly": "node scripts/release-preflight.js npm-tag && pnpm test && pnpm run build && cp ../../README.md ../../LICENSE ../../COPYRIGHT ."
   },
   "keywords": [
     "ai",

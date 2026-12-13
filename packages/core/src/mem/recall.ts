@@ -1,12 +1,15 @@
-import { sameProject } from "./filter.js";
+import { sessionInProject } from "./filter.js";
 /** Unified local recall: source-scoped discovery, lexical evidence, versioned refs. */
 import { createHash } from "node:crypto";
-import * as path from "node:path";
+import path from "node:path";
 import {
-  allowedDocPath,
+  locateDocRefs,
   discoverDocs,
   readDocText,
+  resolveProjectRoot,
+  type DocSources,
   type DocDiscovery,
+  type DocRoute,
 } from "./docs.js";
 import {
   anchorLine,
@@ -54,25 +57,75 @@ const MAX_REFS = 30;
 /** Function and request words. A user turn is a question only when every token
  * is one of these or a query term. Any other word keeps the turn eligible. */
 const QUERY_ECHO_WORDS = new Set([
-  "a", "an", "about", "and", "any", "are", "can", "case", "could", "describe",
-  "did", "do", "does", "explain", "excluded", "for", "from", "how", "in",
-  "include", "is", "limits", "look", "me", "my", "need", "note", "notes",
-  "numeric", "of", "on", "our", "path", "please", "quote", "should", "tell",
-  "that", "the", "there", "this", "to", "up", "was", "were", "what", "when",
-  "where", "which", "who", "why", "will", "would",
+  "a",
+  "an",
+  "about",
+  "and",
+  "any",
+  "are",
+  "can",
+  "case",
+  "could",
+  "describe",
+  "did",
+  "do",
+  "does",
+  "explain",
+  "excluded",
+  "for",
+  "from",
+  "how",
+  "in",
+  "include",
+  "is",
+  "limits",
+  "look",
+  "me",
+  "my",
+  "need",
+  "note",
+  "notes",
+  "numeric",
+  "of",
+  "on",
+  "our",
+  "path",
+  "please",
+  "quote",
+  "should",
+  "tell",
+  "that",
+  "the",
+  "there",
+  "this",
+  "to",
+  "up",
+  "was",
+  "were",
+  "what",
+  "when",
+  "where",
+  "which",
+  "who",
+  "why",
+  "will",
+  "would",
 ]);
 
-interface EvidenceRef extends TextAnchor {
+interface EvidenceRef extends TextAnchor, DocRoute {
   kind: "doc" | "session";
+  scope?: string;
+  currentOnly?: boolean;
   path?: string;
   platform?: MemSourceKind;
   id?: string;
   turn?: number;
-  /** Older v1 refs carry only the primary offsets. */
+  /** Optional in v1; older refs carry only the primary offsets. */
   secondary?: TextAnchor;
   hash: string;
 }
 interface Candidate {
+  priority: number;
   hit: RecallHit;
   source: string;
   anchor: TextAnchor;
@@ -100,9 +153,14 @@ function encodeRef(ref: EvidenceRef): string {
 function validAnchor(anchor: unknown): anchor is TextAnchor {
   if (typeof anchor !== "object" || anchor === null) return false;
   const { start, end } = anchor as TextAnchor;
-  return Number.isSafeInteger(start) && Number.isSafeInteger(end) &&
-    start >= 0 && end >= start;
+  return (
+    Number.isSafeInteger(start) &&
+    Number.isSafeInteger(end) &&
+    start >= 0 &&
+    end >= start
+  );
 }
+
 function decodeRef(ref: string): EvidenceRef | undefined {
   if (ref.length > 8192) return undefined;
   const match = /^(doc|session):v1:([A-Za-z0-9_-]+)$/.exec(ref);
@@ -120,14 +178,17 @@ function decodeRef(ref: string): EvidenceRef | undefined {
       return undefined;
     if (x.kind === "doc")
       return typeof x.path === "string" &&
+        (x.scope === undefined || typeof x.scope === "string") &&
+        (x.currentOnly === undefined || typeof x.currentOnly === "boolean") &&
+        (x.alias === undefined || typeof x.alias === "string") &&
+        (x.linkedFrom === undefined || typeof x.linkedFrom === "string") &&
         (x.secondary === undefined || validAnchor(x.secondary))
         ? x
         : undefined;
     return typeof x.id === "string" &&
       Number.isSafeInteger(x.turn) &&
       (x.turn ?? -1) >= 0 &&
-      x.platform !== undefined &&
-      MEM_SOURCE_KINDS.includes(x.platform)
+      (MEM_SOURCE_KINDS as readonly string[]).includes(x.platform ?? "")
       ? x
       : undefined;
   } catch {
@@ -142,7 +203,11 @@ function positive(value: number | undefined, fallback: number): number {
 }
 /** Effective notes outrank archived / superseded ones at equal coverage. */
 function inactiveRank(hit: RecallHit): number {
-  return hit.status === "archived" || hit.status === "superseded" ? 1 : 0;
+  return hit.status === "archived" ||
+    hit.status === "superseded" ||
+    hit.status === "deprecated"
+    ? 1
+    : 0;
 }
 
 function hasBodyEvidence(bodyCoverage: number, requiredCount: number): boolean {
@@ -155,7 +220,8 @@ function hasBodyEvidence(bodyCoverage: number, requiredCount: number): boolean {
   );
 }
 
-/** Reorder documents within the same identifier tier, leaving session slots in place. */
+/** Keep body evidence ahead of competing titles where the coverage rules
+ * below allow it. Session positions and exact ID priority stay intact. */
 function orderDocBodies(docs: Candidate[]): Candidate[] {
   const out: Candidate[] = [];
   for (const candidate of docs) {
@@ -167,8 +233,10 @@ function orderDocBodies(docs: Candidate[]): Candidate[] {
     const at = out.findIndex((existing) =>
       current
         ? inactiveRank(existing.hit) > 0 ||
-          (candidate.cjkBodyEvidence && !existing.bodyEvidence &&
-            existing.titleCoverage > 0 && !existing.explicitPathMatch)
+          (candidate.cjkBodyEvidence &&
+            !existing.bodyEvidence &&
+            existing.titleCoverage > 0 &&
+            !existing.explicitPathMatch)
         : inactiveRank(existing.hit) === 0 && !existing.bodyEvidence,
     );
     if (at < 0) out.push(candidate);
@@ -230,7 +298,9 @@ function isQueryEcho(text: string, required: readonly string[]): boolean {
     )
   )
     return false;
-  return tokens.every((token) => known.has(token) || QUERY_ECHO_WORDS.has(token));
+  return tokens.every(
+    (token) => known.has(token) || QUERY_ECHO_WORDS.has(token),
+  );
 }
 
 /** The last current note in a declared chain ranks immediately before the note
@@ -271,20 +341,15 @@ interface FollowedLineage {
   successorExcerpt?: string;
 }
 
-/** A successor is readable only when ordinary discovery already accepted it. */
-function successorInSources(discovery: DocDiscovery, rel: string): boolean {
-  return discovery.docs.some((doc) => doc.relPath === rel);
-}
-
 function readScopedDoc(
-  discovery: DocDiscovery,
+  discovery: DocSources,
   rel: string,
   docTexts: Map<string, string>,
   warnings: MemWarning[],
 ): string | undefined {
   const cached = docTexts.get(rel);
   if (cached !== undefined) return cached;
-  const doc = discovery.docs.find((item) => item.relPath === rel);
+  const doc = discovery.find(rel);
   if (!doc) return undefined;
   const text = readDocText(discovery.root, doc.filePath, warnings);
   if (text !== undefined) docTexts.set(rel, text);
@@ -293,15 +358,15 @@ function readScopedDoc(
 
 /**
  * Walk a declared chain to the last note that does not point further.
- * Every hop stays inside the documents discovery already accepted, so Git
- * ignore, knowledge-dir exceptions, and file safety match ordinary reads.
+ * Every hop is checked against the document source policy, so Git ignore,
+ * knowledge-dir exceptions, and file safety match ordinary reads.
  * A cycle or a chain longer than the hop cap does not pick an intermediate
  * note as the current rule.
  */
 function followLineage(
   text: string,
   rel: string,
-  discovery: DocDiscovery,
+  discovery: DocSources,
   docTexts: Map<string, string>,
   warnings: MemWarning[],
 ): FollowedLineage {
@@ -312,10 +377,12 @@ function followLineage(
       ...(start.fault ? { fault: start.fault } : {}),
     };
   }
-  if (!successorInSources(discovery, start.supersededBy)) {
+  if (!discovery.find(start.supersededBy)) {
     return {
       superseded: parseLineageMarks(text).statusSuperseded,
-      fault: "missing-target",
+      fault: discovery.unverified?.has(start.supersededBy)
+        ? "bounded"
+        : "missing-target",
     };
   }
   const seen = new Set<string>([rel]);
@@ -338,8 +405,13 @@ function followLineage(
     ) {
       return { superseded: true, fault: next.fault };
     }
-    if (next.supersededBy && !successorInSources(discovery, next.supersededBy)) {
-      return { superseded: true, fault: "missing-target" };
+    if (next.supersededBy && !discovery.find(next.supersededBy)) {
+      return {
+        superseded: true,
+        fault: discovery.unverified?.has(next.supersededBy)
+          ? "bounded"
+          : "missing-target",
+      };
     }
     if (!next.supersededBy) {
       if (next.superseded) return { superseded: true, fault: "missing-target" };
@@ -367,6 +439,8 @@ function select(
     (a, b) =>
       b.idCoverage - a.idCoverage ||
       b.coverage - a.coverage ||
+      Number(b.explicitPathMatch) - Number(a.explicitPathMatch) ||
+      b.priority - a.priority ||
       b.titleCoverage - a.titleCoverage ||
       b.pathCoverage - a.pathCoverage ||
       b.derivedCoverage - a.derivedCoverage ||
@@ -392,8 +466,12 @@ function select(
   const emitted = new Set<string>();
   // Resolve declared priority before either result count or character budget
   // can discard the current note. Keep the candidate's own evidence anchor.
-  const byRef = new Map(ranked.map((candidate) => [candidate.hit.ref, candidate]));
-  const ordered = liftDeclaredSuccessors(ranked.map((candidate) => candidate.hit));
+  const byRef = new Map(
+    ranked.map((candidate) => [candidate.hit.ref, candidate]),
+  );
+  const ordered = liftDeclaredSuccessors(
+    ranked.map((candidate) => candidate.hit),
+  );
   for (const orderedHit of ordered) {
     const candidate = byRef.get(orderedHit.ref);
     if (!candidate) continue;
@@ -412,13 +490,25 @@ function select(
     if (JSON.stringify(hit).length > maxChars - used) {
       // JSON escaping and metadata also consume the budget. Keep the anchor.
       let cap = Math.min(hit.excerpt.length, available);
-      const sections = hit.sourceKind === "doc" ? documentSections(candidate.source) : undefined;
+      const sections =
+        hit.sourceKind === "doc"
+          ? documentSections(candidate.source)
+          : undefined;
       do {
         hit.excerpt = sections
           ? documentWindow(
-              candidate.source, sections, candidate.anchor, candidate.secondary, cap,
+              candidate.source,
+              sections,
+              candidate.anchor,
+              candidate.secondary,
+              cap,
             ).excerpt
-          : windowAt(candidate.source, candidate.anchor.start, candidate.anchor.end, cap).excerpt;
+          : windowAt(
+              candidate.source,
+              candidate.anchor.start,
+              candidate.anchor.end,
+              cap,
+            ).excerpt;
         cap -= Math.max(1, JSON.stringify(hit).length - (maxChars - used));
       } while (cap > 0 && JSON.stringify(hit).length > maxChars - used);
       if (!hit.excerpt || JSON.stringify(hit).length > maxChars - used) {
@@ -427,7 +517,7 @@ function select(
       }
       truncated = true;
     }
-    if (!hit.excerpt && candidate.excerptTruncated) {
+    if (!hit.excerpt) {
       truncated = true;
       continue;
     }
@@ -440,6 +530,12 @@ function select(
 }
 
 export function recallMem(options: RecallMemOptions): RecallResult {
+  const source = options.source ?? "all";
+  if (!["docs", "history", "all"].includes(source))
+    throw new Error("Invalid recall source.");
+  if (source === "history" && options.path !== undefined)
+    throw new Error("History does not accept a document path.");
+  const currentOnly = options.currentOnly ?? source === "docs";
   const limit = positive(options.limit, 3);
   const maxChars = positive(options.maxChars, 3000);
   const warnings: MemWarning[] = [];
@@ -452,14 +548,32 @@ export function recallMem(options: RecallMemOptions): RecallResult {
   const { tokens, required, terms } = analyzeQuery(query);
   if (!terms.length)
     return {
+      source,
       hits: [],
       totalHits: 0,
-      incomplete: warnings.length > 0,
+      incomplete: false,
       truncated: false,
       warnings,
     };
-  const discovery = discoverDocs(path.resolve(options.cwd ?? process.cwd()), {currentOnly: options.source === "docs", path: options.path});
+  const cwd = options.cwd ?? process.cwd();
+  const discovery: DocDiscovery =
+    source === "history"
+      ? { ...resolveProjectRoot(cwd), docs: [], warnings: [] }
+      : discoverDocs(cwd, { path: options.path, currentOnly });
   warnings.push(...discovery.warnings);
+  const preferred = new Set(
+    (options.preferredPaths ?? []).map((p) =>
+      p.replaceAll("\\", "/").replace(/^\.\//, ""),
+    ),
+  );
+  const folder = path
+    .relative(discovery.root, path.resolve(cwd))
+    .split(path.sep)
+    .join("/");
+  const nearby = new Set(
+    [...preferred].map((p) => path.posix.dirname(p)).filter((p) => p !== "."),
+  );
+  if (folder && !folder.startsWith("..")) nearby.add(folder);
   const candidates: Candidate[] = [];
   const add = (
     text: string,
@@ -471,28 +585,38 @@ export function recallMem(options: RecallMemOptions): RecallResult {
     if (!matches.length && !pathMatches.length) return;
     const sections = ref.kind === "doc" ? documentSections(text) : undefined;
     const heading = sections?.[1];
-    const title = sections ? heading?.title ?? hit.title ?? "" : "";
+    const title = sections ? (heading?.title ?? hit.title ?? "") : "";
     const titleMatches = matchTerms(title, terms);
     const textTerms = matches.map(({ term }) => term);
     let anchor: TextAnchor;
     let secondary: TextAnchor | undefined;
     let window: { excerpt: string; truncated: boolean };
     if (sections) {
-      [anchor, secondary] = documentAnchors(text, sections, textTerms, EXCERPT_CHARS);
+      [anchor, secondary] = documentAnchors(
+        text,
+        sections,
+        textTerms,
+        EXCERPT_CHARS,
+      );
       window = documentWindow(text, sections, anchor, secondary, EXCERPT_CHARS);
     } else {
       const dialogue = excerptAround(text, textTerms, EXCERPT_CHARS);
       anchor = { start: dialogue.anchorStart, end: dialogue.anchorEnd };
       window = dialogue;
     }
-    const matchedTerms = [...new Set([...matches, ...pathMatches].map((h) => h.term))];
+    const matchedTerms = [
+      ...new Set([...matches, ...pathMatches].map((h) => h.term)),
+    ];
     const coverage = required.filter((t) => matchedTerms.includes(t)).length;
     const body = heading
       ? text.slice(0, heading.start) + text.slice(heading.bodyStart)
       : text;
-    const bodyTerms = new Set(sections ? matchTerms(body, terms).map(({ term }) => term) : []);
+    const bodyTerms = new Set(
+      sections ? matchTerms(body, terms).map(({ term }) => term) : [],
+    );
     const bodyCoverage = required.filter((term) => bodyTerms.has(term)).length;
-    const cjkBodyEvidence = bodyTerms.size > 0 && hasCjkBigramCoverage(tokens, bodyTerms);
+    const cjkBodyEvidence =
+      bodyTerms.size > 0 && hasCjkBigramCoverage(tokens, bodyTerms);
     const titleCoverage = titleMatches.length / terms.length;
     const pathCoverage = pathMatches.length / terms.length;
     // Only a turn we can see is just the question loses its rank. A fact that
@@ -518,14 +642,32 @@ export function recallMem(options: RecallMemOptions): RecallResult {
       record.line = anchorLine(text, section, anchor);
       record.section = section.title;
     }
+    let priority = 0;
+    if (hit.path) {
+      if (inactiveRank(record)) priority = -3;
+      else if (hit.status === "proposed" || hit.status === "planned")
+        priority = -1;
+      else if (preferred.has(hit.path)) priority = 5;
+      else if (hit.path.startsWith(".trellis/spec/") || hit.status === "active")
+        priority = 4;
+      else if (nearby.has(path.posix.dirname(hit.path))) priority = 3;
+      else if (
+        hit.status === "implemented" ||
+        hit.path.startsWith(".trellis/research/")
+      )
+        priority = 2;
+      else if (!hit.journal) priority = 1;
+    }
     candidates.push({
+      priority,
       hit: record,
       source: text,
       anchor,
       secondary,
-      excerptTruncated: sections !== undefined && window.truncated,
+      excerptTruncated: window.truncated,
       coverage: echo ? 0 : coverage,
-      bodyEvidence: cjkBodyEvidence || hasBodyEvidence(bodyCoverage, required.length),
+      bodyEvidence:
+        cjkBodyEvidence || hasBodyEvidence(bodyCoverage, required.length),
       cjkBodyEvidence,
       idCoverage: required.filter(
         (term) => /\d/.test(term) && matchedTerms.includes(term),
@@ -536,9 +678,32 @@ export function recallMem(options: RecallMemOptions): RecallResult {
       explicitPathMatch: pathMatches.some(({ term }) => /\.mdx?$/.test(term)),
       // The full versioned neighborhood and speaker must agree. Equal excerpts
       // alone may hide different qualifiers, denials, or attribution.
-      duplicateKey: JSON.stringify([hit.sourceKind, hit.path ?? hit.sessionId,
-        hit.section, ref.hash, anchor.start, anchor.end]),
+      duplicateKey: JSON.stringify([
+        hit.sourceKind,
+        hit.path ?? hit.sessionId,
+        hit.section,
+        ref.hash,
+        anchor.start,
+        anchor.end,
+      ]),
     });
+  };
+  const byPath = new Map(discovery.docs.map((doc) => [doc.relPath, doc]));
+  const locations = locateDocRefs(
+    discovery.root,
+    discovery.git,
+    warnings,
+    discovery,
+  );
+  const sources: DocSources = {
+    ...locations,
+    find(rel) {
+      const known = byPath.get(rel);
+      if (known || options.path !== undefined || currentOnly) return known;
+      const located = locations.find(rel);
+      if (located) byPath.set(rel, located);
+      return located;
+    },
   };
   const docTexts = new Map<string, string>();
   for (const doc of discovery.docs) {
@@ -548,7 +713,7 @@ export function recallMem(options: RecallMemOptions): RecallResult {
     const lineage = followLineage(
       text,
       doc.relPath,
-      discovery,
+      sources,
       docTexts,
       warnings,
     );
@@ -556,13 +721,16 @@ export function recallMem(options: RecallMemOptions): RecallResult {
       ? ("superseded" as const)
       : doc.archived
         ? ("archived" as const)
-        : undefined;
+        : parseLineageMarks(text).status;
     add(
       text,
       {
         sourceKind: "doc",
         title: doc.relPath,
         path: doc.relPath,
+        ...(doc.relPath.startsWith(".trellis/workspace/")
+          ? { journal: true }
+          : {}),
         ...(status ? { status } : {}),
         ...(lineage.supersededBy ? { supersededBy: lineage.supersededBy } : {}),
         ...(lineage.successorExcerpt
@@ -570,7 +738,15 @@ export function recallMem(options: RecallMemOptions): RecallResult {
           : {}),
         ...(lineage.fault ? { lineageFault: lineage.fault } : {}),
       },
-      { kind: "doc", path: doc.relPath, hash: fingerprint(text) },
+      {
+        kind: "doc",
+        path: doc.relPath,
+        hash: fingerprint(text),
+        ...(options.path !== undefined ? { scope: options.path } : {}),
+        ...(currentOnly ? { currentOnly: true } : {}),
+        ...(doc.alias ? { alias: doc.alias } : {}),
+        ...(doc.linkedFrom ? { linkedFrom: doc.linkedFrom } : {}),
+      },
     );
   }
   const filter = resolveFilter({
@@ -578,7 +754,7 @@ export function recallMem(options: RecallMemOptions): RecallResult {
     platform: options.platform,
     limit: WIDE_LIMIT,
   });
-  const sessions = options.source === "docs" ? [] : listAll(filter, warnings);
+  const sessions = source === "docs" ? [] : listAll(filter, warnings);
   // OpenCode sessions share one database; prepare it once per recall, as search does.
   const releases = prepareSqliteStores(sessions, warnings);
   try {
@@ -621,8 +797,12 @@ export function recallMem(options: RecallMemOptions): RecallResult {
   const anchors = strongCurrent.length
     ? strongCurrent
     : strong.filter((c) => inactiveRank(c.hit) > 0);
-  const successors = new Set(strong.filter((c) => !c.hit.lineageFault)
-    .map((c) => c.hit.supersededBy).filter(Boolean));
+  const successors = new Set(
+    strong
+      .filter((c) => !c.hit.lineageFault)
+      .map((c) => c.hit.supersededBy)
+      .filter(Boolean),
+  );
   // A current rule may use fewer query terms than the note it replaces, and a
   // note whose body states the rule must survive archived title matches.
   const pool = anchors.length
@@ -635,9 +815,10 @@ export function recallMem(options: RecallMemOptions): RecallResult {
     : candidates;
   const selected = select(pool, limit, maxChars);
   return {
+    source,
     ...selected,
     totalHits: pool.length,
-    incomplete: warnings.length > 0,
+    incomplete: warnings.some((w) => w.code !== "query-truncated"),
     warnings,
   };
 }
@@ -694,21 +875,29 @@ function dialogueWindow(
 function readDoc(
   ref: string,
   evidence: EvidenceRef,
-  discovery: DocDiscovery,
+  discovery: DocSources,
   budget: number,
   warnings: MemWarning[],
 ): RecallRead | undefined {
-  const abs = path.resolve(discovery.root, evidence.path ?? "");
-  const real = allowedDocPath(discovery.root, abs);
-  if (!real || !discovery.docs.some((d) => d.filePath === real)) {
-    warnings.push({
-      code: "ref-outside-project",
-      message:
-        "document ref is missing or outside the allowed project sources; recall again",
-    });
+  const relative = evidence.path ?? "";
+  const doc = discovery.find(relative, evidence);
+  if (!doc) {
+    warnings.push(
+      discovery.unverified?.has(relative)
+        ? {
+            code: "ref-scope-unverified",
+            message:
+              "source discovery was partial; document ref could not be verified",
+          }
+        : {
+            code: "ref-outside-project",
+            message:
+              "document ref is missing or outside the allowed project sources; recall again",
+          },
+    );
     return undefined;
   }
-  const text = readDocText(discovery.root, real, warnings);
+  const text = readDocText(discovery.root, doc.filePath, warnings);
   if (text === undefined) return undefined;
   const lineage = followLineage(
     text,
@@ -718,7 +907,11 @@ function readDoc(
     warnings,
   );
   const lineageFields = {
-    ...(lineage.superseded ? { status: "superseded" as const } : {}),
+    ...(lineage.superseded
+      ? { status: "superseded" as const }
+      : doc.archived
+        ? { status: "archived" as const }
+        : { status: parseLineageMarks(text).status }),
     ...(lineage.supersededBy ? { supersededBy: lineage.supersededBy } : {}),
     ...(lineage.fault ? { lineageFault: lineage.fault } : {}),
   };
@@ -736,14 +929,23 @@ function readDoc(
       ...lineageFields,
     };
   }
-  if (evidence.end > text.length || (evidence.secondary && evidence.secondary.end > text.length)) {
+  if (
+    evidence.end > text.length ||
+    (evidence.secondary && evidence.secondary.end > text.length)
+  ) {
     warnings.push({
       code: "ref-invalid",
       message: "document anchor is out of bounds",
     });
     return undefined;
   }
-  const w = documentWindow(text, documentSections(text), evidence, evidence.secondary, budget);
+  const w = documentWindow(
+    text,
+    documentSections(text),
+    evidence,
+    evidence.secondary,
+    budget,
+  );
   return {
     ref,
     sourceKind: "doc",
@@ -769,7 +971,7 @@ function readSession(
   const session = listAll(
     resolveFilter({ cwd: root, platform, limit: WIDE_LIMIT }),
     warnings,
-  ).find((s) => s.id === evidence.id && sameProject(s.cwd, root));
+  ).find((s) => s.id === evidence.id && sessionInProject(s, root));
   if (!session) {
     warnings.push({
       code: "ref-missing",
@@ -823,8 +1025,10 @@ function readSession(
 
 /** Expand only versioned refs emitted by recall, with one total batch budget. */
 export function readMemRefs(options: ReadMemRefsOptions): RecallReadResult {
-  const discovery = discoverDocs(path.resolve(options.cwd ?? process.cwd()));
-  const warnings = [...discovery.warnings];
+  const cwd = options.cwd ?? process.cwd();
+  const scoped = new Map<string, DocSources>();
+  let project: ReturnType<typeof resolveProjectRoot> | undefined;
+  const warnings: MemWarning[] = [];
   const budget = positive(options.maxChars, 4000);
   const reads: RecallRead[] = [];
   let used = 0;
@@ -858,19 +1062,56 @@ export function readMemRefs(options: ReadMemRefsOptions): RecallReadResult {
       truncated = true;
       break;
     }
-    let read =
-      evidence.kind === "doc"
-        ? readDoc(ref, evidence, discovery, remaining, warnings)
-        : readSession(ref, evidence, discovery.root, remaining, warnings);
+    const expand = (cap: number): RecallRead | undefined => {
+      project ??= resolveProjectRoot(cwd);
+      if (evidence.kind === "session") {
+        return readSession(ref, evidence, project.root, cap, warnings);
+      }
+      if (evidence.scope !== undefined) {
+        const key = JSON.stringify([evidence.scope, evidence.currentOnly]);
+        let permitted = scoped.get(key);
+        if (!permitted) {
+          try {
+            const scan = discoverDocs(project.root, {
+              path: evidence.scope,
+              currentOnly: evidence.currentOnly,
+            });
+            warnings.push(...scan.warnings);
+            const docs = new Map(scan.docs.map((d) => [d.relPath, d]));
+            permitted = { root: project.root, find: (rel) => docs.get(rel) };
+            scoped.set(key, permitted);
+          } catch {
+            warnings.push({
+              code: "ref-outside-project",
+              message:
+                "Document scope missing or outside this project. Search again.",
+            });
+            return undefined;
+          }
+        }
+        return readDoc(ref, evidence, permitted, cap, warnings);
+      }
+      const scope = evidence.currentOnly ? "current" : "all";
+      let sources = scoped.get(scope);
+      if (!sources) {
+        sources = locateDocRefs(
+          project.root,
+          project.git,
+          warnings,
+          undefined,
+          evidence.currentOnly,
+        );
+        scoped.set(scope, sources);
+      }
+      return readDoc(ref, evidence, sources, cap, warnings);
+    };
+    let read = expand(remaining);
     if (!read) continue;
     let cap = remaining;
     while (JSON.stringify(read).length > allowance && cap > 0) {
       cap -= Math.max(1, JSON.stringify(read).length - allowance);
       if (cap <= 0) break;
-      read =
-        evidence.kind === "doc"
-          ? readDoc(ref, evidence, discovery, cap, warnings)
-          : readSession(ref, evidence, discovery.root, cap, warnings);
+      read = expand(cap);
       if (!read) break;
     }
     if (!read || JSON.stringify(read).length > allowance) {

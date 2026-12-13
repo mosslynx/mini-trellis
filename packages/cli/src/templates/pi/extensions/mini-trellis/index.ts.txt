@@ -75,7 +75,7 @@ function specIndexes(root: string): string[] {
 }
 
 function currentTaskContext(root: string): string | null {
-  if (!exists(join(root, ".trellis", ".current-task"))) return null;
+  if (!process.env.MINI_TRELLIS_TASK_FILE) return null;
   try {
     const file = join(root, ".trellis", "scripts", "task-record.cjs");
     const load = createRequire(join(root, "package.json"));

@@ -1,3 +1,5 @@
+import { taskInventory, selectedState, safePath } from "./task.js";
+import { sessionHost } from "./task-plans.js";
 import fs from "node:fs";
 import path from "node:path";
 import chalk from "chalk";
@@ -8,7 +10,10 @@ import {
   readAntigravityRegistration,
 } from "../utils/antigravity-hooks.js";
 import { AI_TOOLS, type AITool } from "../types/ai-tools.js";
-import { getConfiguredPlatforms } from "../configurators/index.js";
+import {
+  getConfiguredPlatforms,
+  collectPlatformTemplates,
+} from "../configurators/index.js";
 import { needsTrellisMigration } from "./migrate.js";
 import { readCursorHooksConfigIssue } from "../utils/cursor-hooks-config.js";
 import { readCodeBuddySettingsIssue } from "../utils/codebuddy-settings.js";
@@ -29,6 +34,14 @@ export interface DoctorCheck {
   level: DoctorLevel;
   name: string;
   detail: string;
+  hint?: string;
+  runtime?: {
+    at: string;
+    status: string;
+    chars: number;
+    source?: string;
+    lastInjection?: { at: string; chars: number };
+  };
 }
 
 export interface DoctorReport {
@@ -40,10 +53,51 @@ export interface DoctorReport {
 interface RuntimeStatus {
   schema?: number;
   platform?: string;
-  last_hook_at?: string;
-  last_status?: string;
-  last_output_chars?: number;
+  last_hook_at: string;
+  last_status: string;
+  last_output_chars: number;
   last_error_category?: string;
+  last_source?: string;
+  last_injection_at?: string;
+  last_injection_chars?: number;
+}
+
+function observedHook(platform: AITool, event: RuntimeStatus): DoctorCheck {
+  const at = event.last_hook_at;
+  const chars = event.last_output_chars;
+  const status = event.last_status;
+  const source =
+    typeof event.last_source === "string" ? event.last_source : undefined;
+  const delivered = status === "ok" && chars > 0;
+  const lastInjection = delivered
+    ? { at, chars }
+    : typeof event.last_injection_at === "string" &&
+        Number.isFinite(Date.parse(event.last_injection_at)) &&
+        typeof event.last_injection_chars === "number" &&
+        Number.isSafeInteger(event.last_injection_chars) &&
+        event.last_injection_chars > 0
+      ? { at: event.last_injection_at, chars: event.last_injection_chars }
+      : undefined;
+  const ok = status === "ok" || status === "deduped";
+  const details = [
+    `hook ${status}${source ? " (" + source + ")" : ""} at ${at}, emitted ${chars} chars.`,
+  ];
+  if (!delivered && lastInjection)
+    details.push(
+      `Last injection: ${lastInjection.chars} chars at ${lastInjection.at}.`,
+    );
+  if (!ok && event.last_error_category)
+    details.push(`Error: ${event.last_error_category}.`);
+  if (ok) details.push("Confirm model delivery in the client.");
+  return {
+    name: `${platform}-runtime`,
+    level: ok ? "ok" : "warn",
+    detail: details.join(" "),
+    runtime: { at, chars, status, source, lastInjection },
+    ...(!ok && {
+      hint: `Check the host hook log and run mini-trellis refresh --${AI_TOOLS[platform].cliFlag} --dry-run before retrying.`,
+    }),
+  };
 }
 
 interface RecordingStatus {
@@ -155,6 +209,27 @@ const TRIGGER_MARKERS: Record<AITool, [string, string]> = {
   kiro: [".kiro/hooks/session-start.py", "print(context_text"],
 };
 
+export function readHookStatus(
+  cwd: string,
+  platform: AITool,
+): RuntimeStatus | null {
+  try {
+    const file = safePath(cwd, `.trellis/.runtime/hooks/${platform}.json`);
+    if (!fs.lstatSync(file).isFile() || fs.statSync(file).size > 65536)
+      return null;
+    const value = JSON.parse(fs.readFileSync(file, "utf8")) as RuntimeStatus;
+    return value?.schema === 1 &&
+      typeof value.last_status === "string" &&
+      typeof value.last_hook_at === "string" &&
+      Number.isFinite(Date.parse(value.last_hook_at)) &&
+      Number.isInteger(value.last_output_chars) &&
+      (value.last_output_chars ?? -1) >= 0
+      ? value
+      : null;
+  } catch {
+    return null;
+  }
+}
 export function buildDoctorReport(cwd: string): DoctorReport {
   if (needsTrellisMigration(cwd)) {
     return {
@@ -171,31 +246,52 @@ export function buildDoctorReport(cwd: string): DoctorReport {
     };
   }
   const checks: DoctorCheck[] = [];
+  try {
+    const base = ".trellis/.runtime/task-locks";
+    const dir = safePath(cwd, base);
+    if (fs.existsSync(dir))
+      for (const lock of fs
+        .readdirSync(dir)
+        .filter((name) => /^[a-z0-9-]+\.lock$/.test(name))) {
+        const file = safePath(cwd, `${base}/${lock}/owner.json`);
+        let detail = "Owner unknown. Verify whether a writer is active.";
+        if (
+          fs.existsSync(file) &&
+          fs.lstatSync(file).isFile() &&
+          fs.statSync(file).size <= 4096
+        ) {
+          const owner = JSON.parse(fs.readFileSync(file, "utf8"));
+          if (Number.isSafeInteger(owner.pid) && owner.pid > 0) {
+            detail = `PID ${owner.pid}, since ${owner.since}.`;
+            try {
+              process.kill(owner.pid, 0);
+              detail += " Process present.";
+            } catch (error) {
+              detail +=
+                (error as NodeJS.ErrnoException).code === "ESRCH"
+                  ? " Process not found. Check for an interrupted write."
+                  : " Process state unknown.";
+            }
+          }
+        }
+        checks.push({
+          name: "task-lock",
+          level: "warn",
+          detail: lock + " " + detail,
+        });
+      }
+  } catch {
+    checks.push({
+      name: "task-lock",
+      level: "warn",
+      detail: "Could not verify task lock ownership.",
+    });
+  }
   const exists = (relative: string): boolean =>
     fs.existsSync(path.join(cwd, relative));
 
-  const runtimeStatus = (platform: AITool): RuntimeStatus | null => {
-    const file = path.join(
-      cwd,
-      ".trellis",
-      ".runtime",
-      "hooks",
-      `${platform}.json`,
-    );
-    try {
-      const value = JSON.parse(fs.readFileSync(file, "utf8")) as RuntimeStatus;
-      return value?.schema === 1 &&
-        typeof value.last_status === "string" &&
-        typeof value.last_hook_at === "string" &&
-        Number.isFinite(Date.parse(value.last_hook_at)) &&
-        Number.isInteger(value.last_output_chars) &&
-        (value.last_output_chars ?? -1) >= 0
-        ? value
-        : null;
-    } catch {
-      return null;
-    }
-  };
+  const runtimeStatus = (platform: AITool): RuntimeStatus | null =>
+    readHookStatus(cwd, platform);
 
   const workflowReady =
     exists(".trellis") && exists(".trellis/scripts/add_session.py");
@@ -223,6 +319,102 @@ export function buildDoctorReport(cwd: string): DoctorReport {
   });
 
   const platforms = [...getConfiguredPlatforms(cwd)];
+  const inventory = taskInventory(cwd);
+  const helpers = [
+    "task_record.py",
+    "task-record.cjs",
+    "common/recording_lock.py",
+  ].filter((name) => !exists(".trellis/scripts/" + name));
+  checks.push({
+    name: "task-readers",
+    level: helpers.length ? "error" : "ok",
+    detail: helpers.length
+      ? "Missing: " + helpers.join(", ")
+      : "v1 and Markdown plan readers present",
+  });
+  checks.push({
+    name: "task-inventory",
+    level: inventory.issues.length || inventory.legacy ? "warn" : "ok",
+    detail: [
+      `${inventory.managed} readable v1 records, ${inventory.plans} plan candidates`,
+      inventory.legacy
+        ? `Legacy selection ${inventory.legacy} needs confirmation`
+        : "",
+      ...inventory.issues,
+    ]
+      .filter(Boolean)
+      .join(". "),
+  });
+  const host = sessionHost(cwd);
+  checks.push({
+    name: "task-session",
+    level: host ? "ok" : "unknown",
+    detail: host ?? "No unambiguous session. Use an explicit ID or path.",
+  });
+  let permission: string | undefined;
+  try {
+    const selected = selectedState(cwd);
+    permission = selected?.permission;
+    const binding = selected?.binding ?? (host ? "unbound" : "no-session");
+    checks.push({
+      name: "task-binding",
+      level: selected ? "ok" : "unknown",
+      detail: binding,
+      hint:
+        binding === "unbound"
+          ? "Choose a task with mini-trellis task select <id-or-path>."
+          : binding === "no-session"
+            ? "Use mini-trellis task context <id-or-path>. In agy, ask the agent to run task select."
+            : binding === "explicit-file"
+              ? "Using MINI_TRELLIS_TASK_FILE until a task is selected."
+              : undefined,
+    });
+    checks.push({
+      name: "task-recovery",
+      level: selected ? "ok" : "unknown",
+      detail: selected?.source ?? "No selected original verified",
+    });
+  } catch (error) {
+    checks.push({
+      name: "task-binding",
+      level: "warn",
+      detail: "unverified",
+      hint: "Run mini-trellis task list and verify the original before using task select again.",
+    });
+    checks.push({
+      name: "task-recovery",
+      level: "warn",
+      detail: String(error),
+    });
+  }
+  checks.push({
+    name: "task-permission",
+    level: permission ? "ok" : "unknown",
+    detail: permission ?? "No verified managed permission",
+  });
+  for (const platform of platforms) {
+    const supported =
+      platform === "codex" ||
+      platform === "claude-code" ||
+      platform === "antigravity";
+    const expected = collectPlatformTemplates(platform);
+    const missing = [...(expected?.keys() ?? [])].filter(
+      (file) =>
+        /mini-trellis-(plan|task)\/SKILL\.md$/.test(file) && !exists(file),
+    );
+    checks.push({
+      name: "task-host-" + platform,
+      level: missing.length ? "warn" : supported ? "ok" : "unknown",
+      hint: missing.length
+        ? `Preview mini-trellis refresh --${AI_TOOLS[platform].cliFlag} --dry-run.`
+        : undefined,
+      detail: missing.length
+        ? "Missing managed skills: " + missing.join(", ")
+        : supported
+          ? "Automatic task recovery supported. Check the host trigger and runtime below."
+          : "Use explicit task ID or path. Automatic session binding unverified.",
+    });
+  }
   const openCodeVersions = installedOpenCodeVersions(cwd);
   if (openCodeVersions.length > 1)
     checks.push({
@@ -415,21 +607,8 @@ export function buildDoctorReport(cwd: string): DoctorReport {
                     ? "no hook execution observed; check /hooks in agy or Customizations in the desktop host, then start a new session"
                     : "no real hook execution observed; run one host session",
         });
-      } else if (
-        runtime.last_status === "ok" ||
-        runtime.last_status === "deduped"
-      ) {
-        checks.push({
-          level: "ok",
-          name: `${platform}-runtime`,
-          detail: `hook ${runtime.last_status} at ${runtime.last_hook_at ?? "unknown time"}; emitted ${runtime.last_output_chars ?? 0} chars (model delivery still requires real-session evidence)`,
-        });
       } else {
-        checks.push({
-          level: "warn",
-          name: `${platform}-runtime`,
-          detail: `last hook ${runtime.last_status ?? "unknown"} at ${runtime.last_hook_at ?? "unknown time"}${runtime.last_error_category ? `; error ${runtime.last_error_category}` : ""}`,
-        });
+        checks.push(observedHook(platform, runtime));
       }
     }
   }
@@ -477,6 +656,7 @@ export function runDoctor(
               ? chalk.gray
               : chalk.red;
       console.log(`${color(icon)} ${check.name}: ${check.detail}`);
+      if (check.hint) console.log(`  ${check.hint}`);
     }
     console.log();
     console.log(

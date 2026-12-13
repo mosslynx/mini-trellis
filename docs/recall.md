@@ -2,6 +2,25 @@
 
 Read current referenced files first. Use `mem docs` for missing project facts, optionally restricting a file or directory with `--path`; it excludes archive/legacy, journals and task records and never reads dialogue. Use `search`, `list`, and `context` for specific conversation evidence. Explicit `recall` retains combined search, including archives.
 
+Use `mem docs` for current documents. `mem recall` defaults to `--source all`, where `--path` limits documents and project conversations still participate. `--source docs` includes archives and journals. `--source history` accepts no document path. Read checks the original scope, project ownership and content fingerprint again.
+
+## Review project knowledge
+
+`mini-trellis mem check --json` inspects local documents. Use `--path docs` to narrow the scope. It checks relative Markdown file links, replacements, duplicates, pending proposals and review dates. It never fetches external URLs, reads dialogue or deletes content. Link checks cover inline relative Markdown links and skip page anchors. Different values for the same named key across files are labeled `conflict-candidate`. Check meaning, scope and exceptions before acting. Conflicts in free prose still need human or agent review.
+
+Optional Markdown front matter can include the following fields.
+
+```yaml
+---
+status: active
+review_by: 2027-06-01
+---
+```
+
+Use `active` for current rules, `proposed` for open ideas, `planned` for approved future work, `implemented` for delivered work and `deprecated` for retired rules. Use `superseded` and a project-relative `superseded_by` for a replacement. Review dates are reminders based on the UTC calendar day. Check `warnings` for incomplete scans.
+
+For comparable query and identifier matches, task references, project specs and documents in the working directory receive preference. Proposed, planned and retired documents remain discoverable at a lower priority. References never expand `--path` or the permitted corpus.
+
 ## Find a source and read it
 
 ```bash

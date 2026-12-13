@@ -228,22 +228,106 @@ def _format_git_state(repo_root: Path) -> str:
     return f"Git: branch {branch}; {dirty_text}."
 
 
-def _task_context(trellis_dir: Path) -> str | None:
-    """Run the shared task reader only when an explicit task selection exists."""
-    pointer = trellis_dir / ".current-task"
-    if not pointer.exists() and not pointer.is_symlink():
+def _task_context(trellis_dir: Path, platform: str | None, payload: dict, source: str) -> str | None:
+    """Resolve only this session. The v1 reader owns task parsing and permissions."""
+    if source == "clear":
+        return None
+    root = trellis_dir.parent
+    if platform == "antigravity":
+        session_id = _session_id_from_hook(payload, ("conversationId", "conversation_id"))
+    elif platform in {"claude", "codex"}:
+        session_id = _session_id_from_hook(payload, ("session_id", "sessionId", "sessionID"))
+        if not session_id:
+            return None
+    else:
+        session_id = None
+    if session_id:
+        from task_record import HOST_IDS, RecordError, restore_plan  # type: ignore[import-not-found]
+        own_id = os.environ.get(HOST_IDS[platform])
+        if own_id and own_id != session_id:
+            return "STOP: Host session IDs disagree. Verify the original task explicitly."
+        try:
+            plan = restore_plan(root, platform, session_id)
+        except RecordError as exc:
+            return f"Task recovery failed: {exc.source or 'selection'} ({exc.status}). STOP and check the original."
+        if plan["status"] == "unbound":
+            return _explicit_task_context(trellis_dir) if platform == "antigravity" else None
+        selected = plan["source"]
+        if plan["status"] != "selected":
+            return f"Task recovery failed: {selected} ({plan['status']}). STOP and check the original."
+        if not selected.casefold().startswith(".trellis/tasks/"):
+            preview = plan["excerpt"]
+            warning = "STOP: open the original for complete conditions." if plan["excerpt_omitted"] else ""
+            return f"Selected plan: {selected} (read-only, no implementation permission).\n{preview}\n{warning}".strip()
+        match = re.fullmatch(r"\.trellis/tasks/([a-z0-9][a-z0-9-]*)\.md", selected)
+        if not match:
+            return f"STOP: Invalid managed task path: {selected}"
+        return _managed_task_context(trellis_dir, match.group(1))
+    return _explicit_task_context(trellis_dir)
+
+
+def _explicit_task_context(trellis_dir: Path) -> str | None:
+    explicit = Path(os.environ.get("MINI_TRELLIS_TASK_FILE", ""))
+    if not explicit.is_absolute() or explicit.parent != trellis_dir / "tasks" or explicit.suffix != ".md":
+        return None
+    return _managed_task_context(trellis_dir, explicit.stem)
+
+
+def _managed_task_context(trellis_dir: Path, task_id: str) -> str | None:
+    root = trellis_dir.parent
+    result = subprocess.run(
+        ["node", str(trellis_dir / "scripts" / "task-record.cjs"), str(root), task_id],
+        capture_output=True, text=True, encoding="utf-8", timeout=5,
+        creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+    )
+    if result.returncode != 0:
+        return "Task recovery failed: shared reader unavailable. Stop affected work and check the original."
+    return result.stdout.strip() or None
+
+
+def _read_task_context(trellis_dir: Path, platform: str | None, payload: dict, source: str) -> str | None:
+    try:
+        return _task_context(trellis_dir, platform, payload, source)
+    except Exception as exc:
+        return f"Task recovery failed ({type(exc).__name__}). Ask the user before inferring the current task."
+
+
+def _task_hash(context: str | None) -> str | None:
+    return hashlib.sha256(context.encode("utf-8")).hexdigest()[:24] if context else None
+
+
+def _agy_input_key(trellis_dir: Path, payload: dict) -> str | None:
+    """Only skip the JS renderer when all inputs are known and unchanged."""
+    from task_record import (  # type: ignore[import-not-found]
+        HOST_IDS, RecordError, checked_location, checked_path, read_bytes, selected_source, selection_path,
+    )
+    root = trellis_dir.parent
+    session = payload.get("conversationId")
+    own_id = os.environ.get(HOST_IDS["antigravity"])
+    if not session or (own_id and own_id != session):
         return None
     try:
-        result = subprocess.run(
-            ["node", str(trellis_dir / "scripts" / "task-record.cjs"), str(trellis_dir.parent)],
-            capture_output=True, text=True, encoding="utf-8", timeout=5,
-            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
-        )
-        if result.returncode != 0:
-            return "Task recovery failed: shared reader unavailable. Stop affected work; run mini-trellis refresh and check Node.js availability."
-        return result.stdout.strip() or None
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return f"Task recovery failed ({type(exc).__name__}). Stop affected work; do not infer permissions from history."
+        source = selected_source(selection_path(root, "antigravity", session))
+        if source is None:
+            explicit = Path(os.environ.get("MINI_TRELLIS_TASK_FILE", ""))
+            if not explicit.is_absolute() or explicit.parent != trellis_dir / "tasks":
+                return None
+            source = ".trellis/tasks/" + explicit.name
+        if not re.fullmatch(r"\.trellis/tasks/[a-z0-9][a-z0-9-]*\.md", source):
+            return None
+        data, oversized = read_bytes(checked_path(root, source))
+        # Watched files can change independently. Always use the authoritative
+        # reader for them, even when size and timestamps are identical.
+        if oversized or b"- Watch: " in data:
+            return None
+        reader, oversized = read_bytes(checked_location(root, trellis_dir / "scripts" / "task-record.cjs"))
+        if oversized:
+            return None
+        inputs = [source, os.environ.get("MINI_TRELLIS_PROMPT"), os.environ.get("MINI_TRELLIS_TASK_BUDGET"),
+                  hashlib.sha256(data).hexdigest(), hashlib.sha256(reader).hexdigest()]
+        return hashlib.sha256(json.dumps(inputs).encode()).hexdigest()
+    except (RecordError, OSError, ValueError, RuntimeError):
+        return None
 
 
 # Several hosts export CLAUDE_PROJECT_DIR as a compatibility alias. Prefer
@@ -288,13 +372,13 @@ def _detect_platform(input_data: dict) -> str | None:
     if _antigravity_install_dir() is not None:
         return "antigravity"
     script_platform = _script_hook_platform()
-    if isinstance(input_data.get("cursor_version"), str) or script_platform == "cursor":
+    if script_platform:
+        return script_platform
+    if isinstance(input_data.get("cursor_version"), str):
         return "cursor"
     for env_name, platform in PROJECT_DIR_ENV.items():
         if (os.environ.get(env_name) or "").strip():
             return platform
-    if script_platform:
-        return script_platform
     script_parts = set(Path(sys.argv[0]).parts)
     for host_dir, platform in _HOOK_DIR_PLATFORMS.items():
         if host_dir in script_parts:
@@ -678,12 +762,9 @@ def _assemble_bounded_context(
 
     # Reserve complete required blocks first so tags and recovery instructions stay intact.
     if task_context and len(join_required(base_state, task_block)) > MAX_CONTEXT_CHARS:
-        shell_len = len(join_required(base_state, "<current-task>\n\n</current-task>"))
-        max_body = max(0, MAX_CONTEXT_CHARS - shell_len)
-        trimmed_task = _fit_lines_within(task_context, max_body)
-        if not trimmed_task and max_body > 0:
-            trimmed_task = task_context[:max_body].rstrip()
-        task_block = f"<current-task>\n{trimmed_task}\n</current-task>"
+        location = re.search(r"\.trellis/tasks/[a-z0-9-]+\.md", task_context)
+        original = location.group() if location else "the selected original with task context"
+        task_block = f"<current-task>\nSTOP: Constraints exceed the preview budget. Read {original}.\n</current-task>"
 
     base_text = join_required(base_state, task_block)
     remaining = MAX_CONTEXT_CHARS - len(base_text)
@@ -712,6 +793,23 @@ def _write_runtime_status(trellis_dir: Path, platform: str | None, status: str, 
             raise OSError("hook diagnostics escape the project")
         target.parent.mkdir(parents=True, exist_ok=True)
         payload = {"schema": 1, "platform": host, "last_hook_at": datetime.now(timezone.utc).isoformat(), "last_status": status, "last_output_chars": max(0, int(output_chars))}
+        if status == "ok" and output_chars > 0:
+            payload["last_injection_at"] = payload["last_hook_at"]
+            payload["last_injection_chars"] = output_chars
+        else:
+            # A deduplicated startup emits zero characters. Keep the previous
+            # successful injection separately, without copying any prompt text.
+            try:
+                if not target.is_symlink() and target.is_file() and target.stat().st_size <= 65536:
+                    old = _read_context_state(target)
+                    stamp = old.get("last_injection_at")
+                    chars = old.get("last_injection_chars")
+                    if old.get("last_status") == "ok":
+                        stamp, chars = old.get("last_hook_at"), old.get("last_output_chars")
+                    if isinstance(stamp, str) and len(stamp) <= 64 and type(chars) is int and chars > 0:
+                        payload.update(last_injection_at=stamp, last_injection_chars=chars)
+            except OSError:
+                pass
         if error_category: payload["last_error_category"] = error_category
         if content_hash: payload["last_content_hash"] = content_hash
         if source: payload["last_source"] = source
@@ -752,10 +850,25 @@ def _main_impl():
         if project_dir is None:
             print("{}", flush=True)
             return
+    elif _script_hook_platform() in {"claude", "codex"}:
+        # A hook installed in one checkout must never read another checkout's state.
+        owner = Path(__file__).absolute().parents[2].resolve()
+        if not Path(__file__).resolve().is_relative_to(owner):
+            print("{}", flush=True)
+            return
+        own_dir = os.environ.get("CODEX_PROJECT_DIR" if platform == "codex" else "CLAUDE_PROJECT_DIR")
+        for value in [hook_input.get("cwd") or str(Path.cwd()), own_dir]:
+            if not value:
+                continue
+            location = _workspace_dir(value)
+            if location is None or _resolve_project_dir(location) != owner:
+                print("{}", flush=True)
+                return
+        project_dir = owner
     else:
         project_dir = None
         for var, env_platform in PROJECT_DIR_ENV.items():
-            if platform in {"cursor", "trae"} and env_platform != platform:
+            if env_platform != platform:
                 continue
             val = (os.environ.get(var) or "").strip()
             if val:
@@ -797,11 +910,21 @@ def _main_impl():
             print("{}", flush=True)
             return
         if event == "PreInvocation":
-            if status_path is None or _pending_antigravity_checkpoint(
-                hook_input.get("transcriptPath"), _read_context_state(status_path)
-            ) is None:
+            if status_path is None:
                 print("{}", flush=True)
                 return
+            # AGY can resume without SessionStart. Compare only this conversation's
+            # bounded preview, including watched input changes, before taking the lock.
+            previous = _read_context_state(status_path)
+            if _pending_antigravity_checkpoint(hook_input.get("transcriptPath"), previous) is None:
+                key = _agy_input_key(trellis_dir, hook_input)
+                if key and key == previous.get("task_input") and previous.get("task_hash"):
+                    print("{}", flush=True)
+                    return
+                if not key and not previous.get("task_hash"):
+                    if not _read_task_context(trellis_dir, platform, hook_input, "task_refresh"):
+                        print("{}", flush=True)
+                        return
 
         from common.recording_lock import recording_lock  # type: ignore[import-not-found]
         # Re-read state under a hook-scoped lock so overlapping invocations
@@ -809,7 +932,8 @@ def _main_impl():
         with recording_lock(project_dir, timeout=5.0, lock_name="antigravity-hook.lock"):
             _deliver_context(trellis_dir, hook_input, platform, context_key, status_path)
     else:
-        _persist_context_key_for_bash(context_key)
+        if platform == "claude":
+            _persist_context_key_for_bash(context_key)
         _deliver_context(trellis_dir, hook_input, platform, context_key, status_path)
 
 
@@ -908,23 +1032,53 @@ def _deliver_context(
     status_path: Path | None,
 ) -> None:
     previous = _read_context_state(status_path)
-    source = hook_input.get("source") if isinstance(hook_input.get("source"), str) else ""
+    raw_source = hook_input.get("source")
+    source = raw_source if isinstance(raw_source, str) else ""
     metadata = previous
     if platform == "antigravity":
+        metadata = {key: previous[key] for key in ("last_checkpoint_step", "last_checkpoint_hash") if key in previous}
         event = hook_input.get("hookEventName", "SessionStart")
         if event == "PreInvocation":
             checkpoint = _pending_antigravity_checkpoint(hook_input.get("transcriptPath"), previous)
-            if checkpoint is None:
-                print("{}", flush=True)
-                return
-            metadata = checkpoint
-            source = "compact"
+            if checkpoint is not None:
+                metadata = checkpoint
+                source = "compact"
+            else:
+                source = "task_refresh"
         elif event == "SessionStart":
-            metadata = {key: previous[key] for key in ("last_checkpoint_step", "last_checkpoint_hash") if key in previous}
             source = "startup"
         else:
             print("{}", flush=True)
             return
+
+    input_key = _agy_input_key(trellis_dir, hook_input) if platform == "antigravity" else None
+    task_context = _read_task_context(trellis_dir, platform, hook_input, source)
+    if platform == "antigravity":
+        digest = _task_hash(task_context)
+        if digest:
+            metadata["task_hash"] = digest
+        if input_key and task_context and task_context.startswith("Current task: "):
+            if input_key == _agy_input_key(trellis_dir, hook_input):
+                metadata["task_input"] = input_key
+        if source == "task_refresh":
+            if digest == previous.get("task_hash"):
+                if previous.get("task_input") != metadata.get("task_input"):
+                    state = {**previous, **metadata}
+                    if "task_input" not in metadata:
+                        state.pop("task_input", None)
+                    _save_context_state(status_path, state)
+                print("{}", flush=True)
+                return
+            if task_context:
+                message = "Use this current task instead of earlier task state.\n<current-task>\n" + task_context + "\n</current-task>"
+                if len(message) > MAX_CONTEXT_CHARS:
+                    message = "STOP: Task preview exceeds the budget. Read the original with mini-trellis task context."
+            else:
+                message = "No current task. Discard earlier task state and permissions. Do not infer a selection from history."
+            _emit_antigravity(trellis_dir, context_key, status_path, metadata, source, message)
+            return
+        if not task_context and previous.get("task_hash"):
+            task_context = "No current task. Discard earlier task state and permissions."
 
     # Load config for scope filtering and legacy detection
     is_mono, packages, scope_config, task_pkg, default_pkg = _load_trellis_config(
@@ -953,11 +1107,6 @@ def _deliver_context(
     legacy_warning = _check_legacy_spec(trellis_dir, is_mono, packages)
     state_header = _current_state_header(trellis_dir)
     catalog_entry = _load_knowledge_catalog(trellis_dir.parent, spec_index_paths)
-
-    try:
-        task_context = _task_context(trellis_dir)
-    except Exception as exc:
-        task_context = f"Task recovery failed ({type(exc).__name__}). Ask the user before inferring the current task."
 
     guidelines = StringIO()
     guidelines.write("<guidelines>\n")
@@ -1023,7 +1172,8 @@ def _deliver_context(
 
     result: dict[str, object]
     if platform == "antigravity":
-        result = {"injectSteps": [{"systemMessage": {"systemMessage": context_text}}]}
+        _emit_antigravity(trellis_dir, context_key, status_path, metadata, source, context_text)
+        return
     else:
         result = {
             # Claude Code / Qoder / CodeBuddy / Droid / Gemini / Copilot / Trae /
@@ -1046,18 +1196,20 @@ def _deliver_context(
     _save_context_state(status_path, state)
 
 
+def _emit_antigravity(trellis_dir: Path, context_key: str | None, status_path: Path | None,
+                      metadata: dict, source: str, message: str) -> None:
+    digest = hashlib.sha256(message.encode("utf-8")).hexdigest()[:24]
+    print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": message}}]}, ensure_ascii=False), flush=True)
+    _write_runtime_status(trellis_dir, "antigravity", "ok", len(message), context_key=context_key, content_hash=digest, source=source)
+    _save_context_state(status_path, {**metadata, "source": source, "content_hash": digest})
+
+
 if __name__ == "__main__":
     try:
         _main_impl()
     except Exception as exc:
         platform = _LAST_PLATFORM or _detect_platform({})
         project_path = _LAST_PROJECT_DIR
-        if project_path is None and platform not in {"antigravity", "cursor", "trae", None}:
-            for env_name, env_platform in PROJECT_DIR_ENV.items():
-                project = (os.environ.get(env_name) or "").strip()
-                if project and env_platform == platform:
-                    project_path = Path(_normalize_windows_shell_path(project)).resolve()
-                    break
         if project_path:
             _write_runtime_status(
                 project_path / ".trellis" if project_path else Path(".trellis"),

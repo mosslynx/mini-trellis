@@ -7,7 +7,8 @@ import { buildDoctorReport } from "../../src/commands/doctor.js";
 import { init } from "../../src/commands/init.js";
 import { buildMigratePlan, migrate } from "../../src/commands/migrate.js";
 import { buildRefreshPlan, runRefresh } from "../../src/commands/refresh.js";
-import { renderTask, taskStartupContext } from "../../src/commands/task.js";
+import { createTask, renderTask, runTaskAction, taskStartupContext } from "../../src/commands/task.js";
+import { projectStatus } from "../../src/commands/status.js";
 import { uninstall } from "../../src/commands/uninstall.js";
 import { getConfiguredPlatforms } from "../../src/configurators/index.js";
 import { resetResolvedPythonCommand } from "../../src/configurators/shared.js";
@@ -38,6 +39,12 @@ function read(relative: string): string {
 
 function exists(relative: string): boolean {
   return fs.existsSync(path.join(cwd, relative));
+}
+
+function uninstallFixture(): Promise<void> {
+  // This disposable, non-Git fixture contains an initialized developer journal.
+  vi.stubEnv("TRELLIS_ALLOW_DIRTY_UNINSTALL", "1");
+  return uninstall({ yes: true });
 }
 
 function install(): Promise<void> {
@@ -171,6 +178,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   vi.restoreAllMocks();
   resetResolvedPythonCommand();
   setWriteMode("ask");
@@ -320,7 +328,7 @@ describe("Antigravity project integration", () => {
         [group]: { ...entry, PreInvocation: entry.SessionStart },
       });
       write(config, JSON.stringify(legacy));
-      await uninstall({ yes: true });
+    await uninstallFixture();
       expect(JSON.parse(read(config))).toEqual({ other: legacy.other });
     },
   );
@@ -358,6 +366,226 @@ describe("Antigravity project integration", () => {
     }
   });
 
+  it("refreshes the native AGY task once when resuming without SessionStart", async () => {
+    await install();
+    const payload = { workspacePaths: [cwd], conversationId: "agy-first" };
+    const pre = () =>
+      JSON.parse(invoke({ ...payload, hookEventName: "PreInvocation" }));
+    expect(invoke(payload)).not.toContain("<current-task>");
+    vi.stubEnv("ANTIGRAVITY_CONVERSATION_ID", payload.conversationId);
+    const { id } = createTask(
+      {
+        title: "sample",
+        goal: "Review",
+        scope: "docs",
+        completion: ["checked"],
+        references: ["guide.md"],
+        steps: ["Read"],
+        checks: ["marker-42"],
+        watch: ["1=guide.md"],
+      },
+      cwd,
+    );
+    expect(projectStatus(cwd)).toMatchObject({
+      host: "antigravity",
+      current: { source: ".trellis/tasks/sample.md" },
+    });
+    expect(pre().injectSteps[0].systemMessage.systemMessage).toContain(
+      "marker-42",
+    );
+    expect(pre()).toEqual({});
+    expect(
+      invoke(
+        { ...payload, conversationId: "other" },
+        { ANTIGRAVITY_CONVERSATION_ID: "" },
+      ),
+    ).not.toContain("marker-42");
+    expect(invoke({ ...payload, conversationId: "other" })).not.toContain(
+      "marker-42",
+    );
+    runTaskAction({ action: "pause", id }, cwd);
+    expect(pre().injectSteps[0].systemMessage.systemMessage).toContain(
+      "STOP: task paused",
+    );
+    expect(pre()).toEqual({});
+    runTaskAction({ action: "resume", id }, cwd);
+    runTaskAction({ action: "step-start", id, step: 1 }, cwd);
+    write("guide.md", "v1");
+    runTaskAction(
+      { action: "step-complete", id, step: 1, passed: true, result: "ok" },
+      cwd,
+    );
+    expect(pre().injectSteps[0].systemMessage.systemMessage).toContain(
+      "Final verification",
+    );
+    write("guide.md", "v2");
+    expect(pre().injectSteps[0].systemMessage.systemMessage).toContain(
+      "Step status: recheck",
+    );
+    runTaskAction({ action: "unselect", id }, cwd);
+    expect(pre().injectSteps[0].systemMessage.systemMessage).toContain(
+      "No current task",
+    );
+    expect(pre()).toEqual({});
+    expect(projectStatus(cwd).current).toBeNull();
+  }, 30000);
+
+  it("skips Node for unchanged AGY tasks without missing equal-size edits or prompt changes", async () => {
+    await install();
+    vi.stubEnv("ANTIGRAVITY_CONVERSATION_ID", "cache");
+    const { id } = createTask(
+      {
+        title: "cached",
+        goal: "Review",
+        scope: "docs",
+        references: ["doc.md"],
+        steps: ["Read"],
+        checks: ["marker-a"],
+        completion: ["checked"],
+      },
+      cwd,
+    );
+    const calls = path.join(temporary, "calls.txt");
+    const probe = path.join(temporary, "count.cjs");
+    fs.writeFileSync(
+      probe,
+      `require("node:fs").appendFileSync(${JSON.stringify(calls)}, "x")`,
+    );
+    const payload = { workspacePaths: [cwd], conversationId: "cache" };
+    const env = { NODE_OPTIONS: `--require="${probe.replaceAll("\\", "/")}"` };
+    const pre = () =>
+      invoke({ ...payload, hookEventName: "PreInvocation" }, env);
+    expect(invoke(payload, env)).toContain("marker-a");
+    expect(JSON.parse(pre())).toEqual({});
+    expect(JSON.parse(pre())).toEqual({});
+    expect(fs.readFileSync(calls, "utf8")).toBe("x");
+    const original = `.trellis/tasks/${id}.md`;
+    const stat = fs.statSync(path.join(cwd, original));
+    write(original, read(original).replace("marker-a", "marker-b"));
+    fs.utimesSync(path.join(cwd, original), stat.atime, stat.mtime);
+    expect(pre()).toContain("marker-b");
+    expect(JSON.parse(pre())).toEqual({});
+    expect(fs.readFileSync(calls, "utf8")).toBe("xx");
+    vi.stubEnv("MINI_TRELLIS_PROMPT", "compact");
+    expect(pre()).toContain("marker-b");
+    expect(JSON.parse(pre())).toEqual({});
+    expect(fs.readFileSync(calls, "utf8")).toBe("xxx");
+    fs.unlinkSync(path.join(cwd, original));
+    expect(pre()).toContain("STOP");
+  }, 30000);
+
+  it("keeps AGY step checks session-local and prefers a selection to the explicit fallback", async () => {
+    await install();
+    const create = (title: string) =>
+      createTask(
+        {
+          title,
+          goal: "Verify",
+          scope: "docs",
+          references: ["README.md"],
+          steps: ["Read"],
+          completion: ["Verified"],
+          checks: ["Check " + title],
+        },
+        cwd,
+      );
+    const fallback = create("fallback");
+    vi.stubEnv(
+      "MINI_TRELLIS_TASK_FILE",
+      path.join(cwd, ".trellis/tasks/fallback.md"),
+    );
+    vi.stubEnv("ANTIGRAVITY_CONVERSATION_ID", "one");
+    const { id } = create("bound");
+    const payload = { workspacePaths: [cwd], conversationId: "one" };
+    expect(invoke(payload)).toContain("Check bound");
+    expect(projectStatus(cwd).current?.source).toBe(".trellis/tasks/bound.md");
+    expect(buildDoctorReport(cwd).checks).toContainEqual(
+      expect.objectContaining({ name: "task-binding", detail: "bound" }),
+    );
+    expect(buildDoctorReport(cwd).checks).toContainEqual(
+      expect.objectContaining({
+        name: "task-session",
+        level: "ok",
+        detail: "antigravity",
+      }),
+    );
+    runTaskAction({ action: "step-start", id, step: 1 }, cwd);
+    vi.stubEnv("ANTIGRAVITY_CONVERSATION_ID", "two");
+    expect(buildDoctorReport(cwd).checks).toContainEqual(
+      expect.objectContaining({
+        name: "task-binding",
+        detail: "explicit-file",
+      }),
+    );
+    expect(projectStatus(cwd).current?.source).toBe(
+      ".trellis/tasks/fallback.md",
+    );
+    runTaskAction({ action: "step-pause", id, step: 1 }, cwd);
+    runTaskAction({ action: "step-resume", id, step: 1 }, cwd);
+    runTaskAction({ action: "step-start", id, step: 1 }, cwd);
+    vi.stubEnv("ANTIGRAVITY_CONVERSATION_ID", "one");
+    const result = {
+      action: "step-complete",
+      id,
+      step: 1,
+      passed: true,
+      result: "verified",
+    } as const;
+    expect(() => runTaskAction(result, cwd)).toThrow(/changed/);
+    vi.stubEnv("ANTIGRAVITY_CONVERSATION_ID", "two");
+    runTaskAction(result, cwd);
+    runTaskAction({ action: "complete", id, result: "done" }, cwd);
+    vi.stubEnv("ANTIGRAVITY_CONVERSATION_ID", "one");
+    const pre = () =>
+      JSON.parse(invoke({ ...payload, hookEventName: "PreInvocation" }));
+    expect(pre().injectSteps[0].systemMessage.systemMessage).toContain(
+      "No current task",
+    );
+    expect(pre()).toEqual({});
+    runTaskAction({ action: "unselect", id }, cwd);
+    expect(pre().injectSteps[0].systemMessage.systemMessage).toContain(
+      "Check fallback",
+    );
+    expect(projectStatus(cwd).current?.progress?.title).toBe(fallback.title);
+    expect(pre()).toEqual({});
+  }, 30000);
+
+  it("isolates native AGY plans, handles missing originals and preserves compact checkpoints", async () => {
+    await install();
+    vi.stubEnv("ANTIGRAVITY_CONVERSATION_ID", "plan-a");
+    const id = ".trellis/work/plan.md";
+    write(id, "# Plan\n## Current state\nRead only signal");
+    runTaskAction({ action: "select", id }, cwd);
+    const transcriptPath = path.join(temporary, "native.jsonl");
+    const payload = {
+      workspacePaths: [cwd],
+      conversationId: "plan-a",
+      transcriptPath,
+    };
+    const pre = () =>
+      JSON.parse(invoke({ ...payload, hookEventName: "PreInvocation" }));
+    expect(invoke(payload)).toContain("Read only signal");
+    expect(pre()).toEqual({});
+    fs.writeFileSync(transcriptPath, '{"type":"CHECKPOINT","step_index":4}\n');
+    const compact = pre().injectSteps[0].systemMessage.systemMessage;
+    expect(compact).toContain("Read only signal");
+    expect(compact).toContain("follows compact");
+    expect(pre()).toEqual({});
+    write(id, "# Plan\n## Current state\nChanged signal");
+    const update = pre().injectSteps[0].systemMessage.systemMessage;
+    expect(update).toContain("Changed signal");
+    expect(update).not.toContain("follows compact");
+    expect(pre()).toEqual({});
+    fs.unlinkSync(path.join(cwd, id));
+    expect(pre().injectSteps[0].systemMessage.systemMessage).toContain("STOP");
+    vi.stubEnv("ANTIGRAVITY_CONVERSATION_ID", "plan-b");
+    expect(projectStatus(cwd).current).toBeNull();
+    vi.stubEnv("CODEX_THREAD_ID", "outer");
+    expect(() => runTaskAction({ action: "select", id }, cwd)).toThrow(
+      /unambiguous/,
+    );
+  }, 30000);
+
   it("dedupes startup and delivers one handoff per new tail checkpoint across partial writes and rotation", async () => {
     await install();
     write(
@@ -368,7 +596,7 @@ describe("Antigravity project integration", () => {
         title: "Recover the selected task",
         status: "paused",
         permission: "inspect_only",
-        goal: "Verify the current contract. " + "task background ".repeat(1000),
+        goal: "Verify the current contract.",
         scope: "src/",
         references: ["docs/contract.md"],
         completion: ["all tests pass"],
@@ -385,7 +613,10 @@ describe("Antigravity project integration", () => {
         updatedAt: "2026-11-20T00:00:00.000Z",
       }),
     );
-    write(".trellis/.current-task", "compact-recovery\n");
+    vi.stubEnv(
+      "MINI_TRELLIS_TASK_FILE",
+      path.join(cwd, ".trellis/tasks/compact-recovery.md"),
+    );
     write(".trellis/index.md", "- .trellis/research/contract.md — " + "k".repeat(1200));
     const currentTask = `<current-task>\n${taskStartupContext(cwd)}\n</current-task>`;
     const transcriptPath = path.join(temporary, "transcript.jsonl");
@@ -420,6 +651,8 @@ describe("Antigravity project integration", () => {
     );
     expect(JSON.parse(read(stateFile))).toEqual({
       source: "startup",
+      task_hash: expect.any(String),
+      task_input: expect.any(String),
       content_hash: expect.any(String),
     });
     fs.appendFileSync(transcriptPath, "\n" + record("USER_INPUT", 3) + "\n");
@@ -465,6 +698,8 @@ describe("Antigravity project integration", () => {
     expect(pre()).toEqual({});
     expect(JSON.parse(read(stateFile))).toEqual({
       source: "compact",
+      task_hash: expect.any(String),
+      task_input: expect.any(String),
       content_hash: expect.any(String),
       last_checkpoint_step: 5,
       last_checkpoint_hash: hashContent(record("CHECKPOINT", 5)).slice(0, 16),
@@ -540,7 +775,7 @@ describe("Antigravity project integration", () => {
           ),
         }),
       );
-      await uninstall({ yes: true });
+    await uninstallFixture();
       expect(JSON.parse(read(config))).toEqual({ user: other });
     },
   );
@@ -904,7 +1139,7 @@ describe("Antigravity project integration", () => {
       ]),
     );
 
-    await uninstall({ yes: true });
+    await uninstallFixture();
     expect(JSON.parse(read(config))).toEqual(userHooks);
     expect(exists(hook)).toBe(false);
     expect(read(".agent/skills/custom/SKILL.md")).toBe("legacy user skill\n");
@@ -1086,6 +1321,37 @@ describe("Antigravity project integration", () => {
     });
     expect(res.status, res.stderr).toBe(0);
     expect(JSON.parse(res.stdout)).toEqual({ task_pkg: null, default_pkg: "pkg-b" });
+  });
+
+  it("handles a runtime directory created concurrently on first startup", async () => {
+    await install();
+    const command = JSON.parse(read(config))[group].SessionStart[0].command as string;
+    const pythonCmd = command.slice(0, command.indexOf(" -X utf8 "));
+    const probe = path.join(temporary, "first_start.py");
+    // Model the extended path Windows can return when the missing parent
+    // appears between the two lookups inside Path.resolve().
+    fs.writeFileSync(probe, String.raw`
+from pathlib import Path
+import sys
+sys.path.insert(0, '.trellis/scripts')
+from common.recording_lock import recording_lock
+
+class StartupPath(type(Path())):
+    def resolve(self, *args, **kwargs):
+        if self.name == "antigravity-hook.lock" and not self.parent.exists():
+            self.parent.mkdir()
+            return Path("\\\\?\\" + str(self))
+        return super().resolve(*args, **kwargs)
+
+with recording_lock(StartupPath.cwd(), lock_name="antigravity-hook.lock"):
+    assert Path(".trellis/.runtime/antigravity-hook.lock").is_file()
+`);
+    const result = spawnSync(`${pythonCmd} -X utf8 "${probe}"`, {
+      shell: true,
+      cwd,
+      encoding: "utf8",
+    });
+    expect(result.status, result.stderr).toBe(0);
   });
 
   it("serializes concurrent Antigravity startup invocations so context delivers once", async () => {

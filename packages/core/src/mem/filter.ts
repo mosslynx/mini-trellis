@@ -81,7 +81,7 @@ function real(p: string): string {
 }
 
 /** True iff `sessionCwd` is within `target` (exact match or descendant
- * directory). When `target` is undefined there is no scoping and everything
+ * directory in the same checkout). When `target` is undefined there is no scoping and everything
  * matches; sessions with an unknown cwd are dropped under scoping. */
 export function sameProject(
   sessionCwd: string | undefined,
@@ -91,7 +91,18 @@ export function sameProject(
   if (!sessionCwd) return false;
   const a = real(sessionCwd);
   const b = real(target);
-  return a === b || a.startsWith(b + path.sep);
+  if (a === b) return true;
+  if (!a.startsWith(b + path.sep)) return false;
+  // A nested checkout owns its sessions even if it shares a parent directory.
+  for (let dir = a; dir !== b; dir = path.dirname(dir)) {
+    if (
+      fs.existsSync(path.join(dir, ".git")) ||
+      fs.existsSync(path.join(dir, ".trellis"))
+    )
+      return false;
+    if (dir === path.dirname(dir)) return false;
+  }
+  return true;
 }
 
 type SessionWorkspace = Pick<MemSessionInfo, "cwd" | "cwds">;

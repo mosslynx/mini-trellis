@@ -1,6 +1,6 @@
 # Agent 配置
 
-以下集成都可以使用项目 Markdown。启动入口、原始对话读取和 compact 恢复因平台而异。本页对应 v0.4.1。
+以下集成都可以使用项目 Markdown。启动入口、原始对话读取和 compact 恢复因平台而异。本页对应 v0.5.0-local。
 
 <a id="capabilities"></a>
 ## 平台能力
@@ -217,6 +217,10 @@ mini-trellis doctor
 与 Codex、ZCode 共用 `.agents/skills/` 中的 remember、session-insight、update-spec。用 `/mini-trellis-remember` 保存决定，后续在新会话用 `mini-trellis mem recall <关键词>` 找到原项目约定。
 
 项目的 `.agents/hooks.json` 注册 `mini-trellis-session-start`。在 CLI 的 `/hooks` 或桌面端自定义面板核对该组，再开启新会话。`doctor` 显示注册与最近观察到的执行。
+
+在 `agy` 会话中让模型执行 `mini-trellis task select <ID或路径>`，再用 `mini-trellis status` 核对。会话选择优先于 `MINI_TRELLIS_TASK_FILE`。解除选择后，如果进程仍设有该变量，就会重新使用指定文件。Windows 上实测 `agy 1.5.30` 的模型命令提供会话 ID，手动 `!` 命令没有提供。手动核对请用 `mini-trellis task context <ID或路径>`。
+
+已有项目先预览，再运行 `mini-trellis refresh --antigravity`。确保同组的 `SessionStart` 和 `PreInvocation` 都已启用。重开会话后，首次模型调用前会复核任务。摘要变化时才补发，解除绑定或任务完成时会提示旧状态失效。`/compact` 后仍按检查点恢复上下文。未提供会话标识或调用前 Hook 的客户端，请显式核对任务原件。
 
 现行版本使用 `.agents/` 并支持 `SessionStart`。CLI 从 1.5.4 起提供 `cwd`，早期输入则根据挂载目录定位同一个已初始化项目。只识别 `.agent/skills` 或没有 `SessionStart` 的旧版，可以打开项目根目录，让 Agent 读取 `AGENTS.md` 或按文件路径使用共享技能。参见官方[技能](https://antigravity.google/docs/skills)与 [Hook](https://antigravity.google/docs/hooks) 说明。
 

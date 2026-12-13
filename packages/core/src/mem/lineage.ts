@@ -2,7 +2,7 @@
  * Local knowledge-lineage marks for Markdown notes.
  *
  * Strict, bounded parsing only — no YAML library and no network. Recognizes
- * `status: superseded` and `superseded_by: <repo-relative path>` in YAML
+ * `status`, `review_by` and `superseded_by` in YAML
  * front matter or as ATX-heading / bare lines in a short preamble.
  *
  * An invalid, missing, escaping, or self `superseded_by` target is not
@@ -14,7 +14,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 
 import { allowedDocPath } from "./docs.js";
-import type { LineageFault } from "./types.js";
+import type { LineageFault, NoteStatus } from "./types.js";
 
 /** Hard caps so a hostile note cannot force unbounded scanning. */
 const MAX_SCAN_CHARS = 8192;
@@ -34,6 +34,8 @@ export interface DocLineage {
 }
 
 interface RawMark {
+  status?: NoteStatus;
+  reviewBy?: string;
   statusSuperseded: boolean;
   supersededByRaw?: string;
 }
@@ -74,10 +76,17 @@ function applyLine(mark: RawMark, line: string): void {
   if (!trimmed) return;
   const status = STATUS_RE.exec(trimmed);
   if (status) {
-    const value = scalar(status[2] ?? "");
-    if (value?.toLowerCase() === "superseded") mark.statusSuperseded = true;
+    const value = scalar(status[2] ?? "")?.toLowerCase();
+    if (value === "superseded") mark.statusSuperseded = true;
+    else if (
+      value &&
+      /^(active|proposed|planned|implemented|deprecated)$/.test(value)
+    )
+      mark.status = value as NoteStatus;
     return;
   }
+  const review = /^review_by:\s*(.+)$/i.exec(trimmed);
+  if (review) mark.reviewBy = scalar(review[1] ?? "");
   const by = SUPERSEDED_BY_RE.exec(trimmed);
   if (by) {
     const value = scalar(by[2] ?? "");
@@ -114,7 +123,11 @@ export function parseLineageMarks(text: string): RawMark {
     const line = lines[i] ?? "";
     const trimmed = line.trim();
     if (!trimmed) continue;
-    if (STATUS_RE.test(trimmed) || SUPERSEDED_BY_RE.test(trimmed)) {
+    if (
+      STATUS_RE.test(trimmed) ||
+      SUPERSEDED_BY_RE.test(trimmed) ||
+      /^review_by:/i.test(trimmed)
+    ) {
       applyLine(mark, line);
       continue;
     }
@@ -166,9 +179,7 @@ export function parseDocLineage(
 ): DocLineage {
   const mark = parseLineageMarks(text);
   if (!mark.supersededByRaw) {
-    return mark.statusSuperseded
-      ? { superseded: true }
-      : { superseded: false };
+    return mark.statusSuperseded ? { superseded: true } : { superseded: false };
   }
   if (escapesProject(mark.supersededByRaw)) {
     return {
