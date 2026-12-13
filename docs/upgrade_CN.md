@@ -2,6 +2,12 @@
 
 在项目根目录更新 CLI 与项目集成。修改受管文件前，先备份自定义配置和项目知识，包括被 Git 忽略的文件。
 
+## 本地定制版
+
+`-local` 版本默认拒绝切换到 npm。更新源码并运行 `pnpm build`，然后在目标项目执行 `mini-trellis refresh --dry-run --json`，检查 `tasks` 中的格式、可读数量、旧选择与异常。确认后使用 `mini-trellis refresh` 和 `mini-trellis doctor --json`。旧的 `.current-task` 只作为候选，在目标会话中显式执行 `task select <ID>`。刷新捕获到写入错误时尝试还原受管文件。异常退出仍需检查备份。
+
+只有明确切换到 npm 时才使用 `upgrade --tag <版本或标签>`，该操作可能替换本地任务、权限和文档检索能力。下列默认通道说明适用于官方发行包。
+
 ## 升级 CLI 并刷新项目
 
 ```bash
@@ -49,6 +55,8 @@ mini-trellis refresh --opencode --opencode-version 2
 ## 从项目卸载
 
 **卸载会删除整个 `.trellis/`，包含规范、调研、日志，以及受管集成文件。** 继续前先保存需要保留的知识和自定义配置。
+
+`--yes` 仍会检查未提交、被忽略或无法通过 Git 核实的任务、计划、附件和知识文档。与初始模板完全相同的未跟踪文件可重新生成。
 
 ```bash
 mini-trellis uninstall --dry-run

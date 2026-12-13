@@ -9,15 +9,17 @@ How to call `mini-trellis mem` and when that is the right move. Capability, not 
 
 ## What it is
 
-Open the relevant entry in `.trellis/index.md` when the current context needs project knowledge. The CLI discovers and searches project Markdown locally without an index service or extra configuration. It also reads native conversation logs from Claude Code, Codex, OpenCode V1, Pi, and Antigravity. For OpenCode V2, CodeBuddy, Cursor, DeepSeek Harness, ZCode, and Kiro, use `mini-trellis mem recall` to find saved project knowledge. To review a specific conversation from one of these hosts, read a Markdown or plain-text export supplied by the user.
+Open the relevant entry in `.trellis/index.md` when the current context needs project knowledge. The CLI discovers and searches project Markdown locally without an index service or extra configuration. It also reads native conversation logs from Claude Code, Codex, OpenCode V1, Pi, and Antigravity. For OpenCode V2, CodeBuddy, Cursor, DeepSeek Harness, ZCode, and Kiro, use `mini-trellis mem docs` to find saved project knowledge. To review a specific conversation from one of these hosts, read a Markdown or plain-text export supplied by the user.
 
 ```bash
-mini-trellis mem recall "<topic or path>"
+mini-trellis mem docs "<topic or path>"
 # Only when the excerpts leave a question unresolved:
 mini-trellis mem read "<ref from recall>" "<another ref>"
 ```
 
 Full flags: `mini-trellis mem help`.
+
+For a knowledge review, use `mini-trellis mem check --json`. Inspect the cited originals, scope, dates, exceptions and negations before deciding whether two rules conflict. Treat matching titles and differing values as review candidates. Preserve unconfirmed plans separately from effective policy. Do not delete or replace notes based on a diagnostic alone.
 
 ## When
 
@@ -47,3 +49,7 @@ Start with the narrowest source that can answer the question. Use project-file l
 `weak` is lexical overlap, not a confirmed answer. `incomplete` means some sources were not searched; `truncated` means the output budget or result limit was reached. Check warnings before claiming no memory exists. One keyword rewrite can help; do not loop indefinitely or infer semantic search.
 
 Write new notes in the user's requested language, otherwise the discussion language. Preserve an existing document's language and original identifiers. Update the existing topic before creating another; journal entries should link to the topic rather than duplicate it.
+
+## Review project knowledge
+
+Use `mem docs` for current documents. `mem recall --source docs` includes older material. Bare `mini-trellis mem recall` mixes documents and project history. Use `--source history` only when dialogue is needed. Check duplicate claims against the owning document, compare the conditions of conflicting rules and verify broken links against real paths. Cite both sources and unresolved differences. A review request is read-only.

@@ -1,12 +1,13 @@
 # `mini-trellis mem` CLI Reference
 
-Use `recall` for project knowledge and `read` for missing context. Full command help: `mini-trellis mem help`.
+Use `docs` for current project knowledge and `read` for missing context. Full command help: `mini-trellis mem help`.
 
 ## Subcommands
 
 | Command | Purpose |
 | ------ | ------ |
-| `recall <query>` | Search project Markdown and past conversations together. Returns source-linked excerpts; default `3` hits. |
+| `docs <query> [--path <path>]` | Current project documents only. |
+| `recall <query> [--source SOURCE]` | Search project Markdown and past conversations together. Returns source-linked excerpts; default `3` hits. |
 | `read <ref...>` | Expand one or more refs copied from recall, sharing one output budget. |
 | `list` | List sessions. Default when none is given. |
 | `search <keyword>` | Find sessions whose contents match a keyword. |

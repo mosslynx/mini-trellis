@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { vi, afterEach, describe, expect, it } from "vitest";
 import { buildRefreshPlan, runRefresh } from "../../src/commands/refresh.js";
 import { collectTrellisScriptTemplates } from "../../src/templates/extract.js";
 import {
@@ -23,6 +23,34 @@ afterEach(() => {
 });
 
 describe("refresh", () => {
+  it("restores original scripts on a failed refresh without touching session data", () => {
+    const cwd = project();
+    const files = [...collectTrellisScriptTemplates().keys()];
+    const binding = ".trellis/.runtime/plan-sessions/codex/fixture.json";
+    const manifest: Record<string, string> = {};
+    for (const file of [files[0], files[1], binding]) {
+      fs.mkdirSync(path.dirname(path.join(cwd, file)), { recursive: true });
+      fs.writeFileSync(path.join(cwd, file), "before");
+      if (file !== binding) manifest[file] = hashContent("before");
+    }
+    writeManifest(cwd, { version: 1, files: manifest });
+    const rename = fs.renameSync;
+    let interrupted = false;
+    const spy = vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+      if (!interrupted && to === path.join(cwd, files[1])) {
+        interrupted = true;
+        throw new Error("fixture failure");
+      }
+      rename(from, to);
+    });
+    try {
+      expect(() => runRefresh({ cwd })).toThrow("fixture failure");
+    } finally {
+      spy.mockRestore();
+    }
+    for (const file of [files[0], files[1], binding])
+      expect(fs.readFileSync(path.join(cwd, file), "utf8")).toBe("before");
+  });
   it("updates a previously managed asset and leaves an unclaimed edit alone", () => {
     const cwd = project();
     const templates = collectTrellisScriptTemplates();

@@ -26,6 +26,10 @@ const { fakeHome } = vi.hoisted(() => {
   return { fakeHome };
 });
 
+vi.mock("node:fs", async () => ({
+  ...(await vi.importActual<typeof import("node:fs")>("node:fs")),
+}));
+
 vi.mock("node:os", async () => {
   const actual = await vi.importActual<typeof import("node:os")>("node:os");
   return { ...actual, homedir: () => fakeHome };
@@ -705,7 +709,15 @@ describe("readMemContext", () => {
     writeJsonl(nodePath.join(otherDir, `${prefix}-other.jsonl`), [
       claudeUser(otherCwd, "limit nine in the other project"),
     ]);
-    nodeFs.chmodSync(unreadFile, 0);
+    // Windows and privileged processes can read files even with mode 000.
+    const access = nodeFs.accessSync;
+    const check = vi
+      .spyOn(nodeFs, "accessSync")
+      .mockImplementation((file, mode) => {
+        if (file === unreadFile && mode === nodeFs.constants.R_OK)
+          throw Object.assign(new Error("Permission denied"), { code: "EACCES" });
+        return access(file, mode);
+      });
     try {
       readMemContext({
         sessionId: prefix,
@@ -724,7 +736,7 @@ describe("readMemContext", () => {
         warnings.some((warning) => warning.message.includes("limit nine")),
       ).toBe(false);
     } finally {
-      nodeFs.chmodSync(unreadFile, 0o644);
+      check.mockRestore();
     }
   });
 });

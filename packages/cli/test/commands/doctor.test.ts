@@ -19,6 +19,15 @@ function makeProject(): string {
     path.join(cwd, "AGENTS.md"),
     agentsMdContent,
   );
+  for (const reader of [
+    "task-record.cjs",
+    "task_record.py",
+    "common/recording_lock.py",
+  ]) {
+    const target = path.join(cwd, ".trellis/scripts", reader);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, "fixture");
+  }
   return cwd;
 }
 
@@ -32,7 +41,10 @@ describe("doctor", () => {
     [".trellis/workflow.md", "# Four phases\n"],
     [".claude/hooks/inject-workflow-state.py", "# stage injector\n"],
     [".codex/hooks/inject-subagent-context.py", "# stage injector\n"],
-    ["AGENTS.md", "<!-- TRELLIS:START -->\nRead workflow.md\n<!-- TRELLIS:END -->\n"],
+    [
+      "AGENTS.md",
+      "<!-- TRELLIS:START -->\nRead workflow.md\n<!-- TRELLIS:END -->\n",
+    ],
     ["AGENTS.md", "<!-- TRELLIS:START -->\nRead workflow.md\n"],
   ])("routes legacy %s to migration instead of init", (relative, content) => {
     const cwd = makeProject();
@@ -158,5 +170,34 @@ describe("doctor", () => {
     );
     expect(runtime?.level).toBe("ok");
     expect(runtime?.detail).toContain("512 chars");
+    expect(runtime).toMatchObject({
+      runtime: { at: "2026-10-10T00:00:00Z", chars: 512, status: "ok" },
+    });
+    const unbound = buildDoctorReport(cwd).checks.find(
+      (c) => c.name === "task-binding",
+    );
+    expect(unbound?.hint).toContain("task context");
+    const failure = {
+      schema: 1,
+      last_status: "error",
+      last_error_category: "timeout",
+      last_hook_at: "2026-10-10T00:01:00Z",
+      last_output_chars: 0,
+      last_source: "compact",
+      last_injection_at: "2026-10-10T00:00:00Z",
+      last_injection_chars: 512,
+    };
+    fs.writeFileSync(
+      path.join(cwd, ".trellis/.runtime/hooks/claude-code.json"),
+      JSON.stringify(failure),
+    );
+    const error = buildDoctorReport(cwd).checks.find(
+      (c) => c.name === "claude-code-runtime",
+    );
+    expect(error).toMatchObject({
+      level: "warn",
+      runtime: { source: "compact", chars: 0, lastInjection: { chars: 512 } },
+    });
+    expect(error?.hint).toContain("refresh --claude --dry-run");
   });
 });

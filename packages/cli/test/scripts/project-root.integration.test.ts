@@ -103,7 +103,13 @@ describe("project root agreement", () => {
   it("uses an uninitialized Git root and otherwise keeps the requested directory", () => {
     const child = path.join(temporary, "src");
     fs.mkdirSync(child);
+    // Some hosts put TEMP under a home directory with its own .trellis.
+    // Isolate this fixture from that enclosing project when present.
+    const boundary = path.join(child, ".git");
+    const inherited = resolveProjectRoot(temporary).root !== temporary;
+    if (inherited) fs.mkdirSync(boundary);
     expect(roots(child)).toEqual([child, child]);
+    if (inherited) fs.rmdirSync(boundary);
     execFileSync("git", ["init", "-q"], { cwd: temporary });
     expect(roots(child)).toEqual([temporary, temporary]);
   });

@@ -235,7 +235,7 @@ function fitLinesWithin(text, limit) {
 }
 
 function readTaskContext(directory) {
-  if (!existsSync(join(directory, ".trellis", ".current-task"))) return null
+  if (!process.env.MINI_TRELLIS_TASK_FILE) return null
   try {
     const file = join(directory, ".trellis", "scripts", "task-record.cjs")
     const text = createRequire(file)(file).startupContext(directory)

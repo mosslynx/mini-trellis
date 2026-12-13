@@ -80,6 +80,8 @@ function tagVersionFromEnv() {
 }
 
 export function computeNpmTag(version) {
+  if (version.includes("-local"))
+    fail(`Local build ${version} has no npm channel. Use a Git tag or pack the workspace locally.`);
   if (/-beta\./.test(version)) return "beta";
   if (/-rc\./.test(version)) return "rc";
   if (/-alpha\./.test(version)) return "alpha";
@@ -313,7 +315,7 @@ async function main() {
     return;
   }
   if (cmd === "npm-tag") {
-    const v = readVersions();
+    const v = checkVersions({ requireTag: false, quiet: true });
     process.stdout.write(computeNpmTag(v.cliVersion) + "\n");
     return;
   }

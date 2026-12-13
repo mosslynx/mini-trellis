@@ -2,6 +2,25 @@
 
 先读当前引用文件；缺少项目依据时使用 `mem docs`，可加 `--path` 限定文件或目录。它不读取对话，排除 archive/legacy、journal 和任务记录 目录。需要具体对话证据时使用 `search`、`list` 和 `context`。显式 `recall` 保留项目文档与对话混合搜索，包含归档。
 
+`mem docs` 只查现行项目文档。`mem recall` 默认等同于 `--source all`，其中 `--path` 只限定文档，仍会搜索项目对话。`--source docs` 包含归档和日志。`--source history` 只查对话，不接受 `--path`。引用回读会重新核实原检索范围、项目归属和正文指纹。
+
+## 检查项目知识
+
+`mini-trellis mem check --json` 只读核对当前项目文档。可加 `--path docs` 缩小范围。它检查相对 Markdown 文件链接、替代关系、重复正文、待确认方案和复核日期。检查不访问网络，不展开会话历史，不自动删除内容。链接检查限行内相对 Markdown 链接，不验证页面锚点。不同文件中同名键的值不同会标为 `conflict-candidate`。请核实语义、适用范围和例外，普通段落中的矛盾仍需人工或 AI 审阅。
+
+在可选的 Markdown 文首元数据中使用以下字段。
+
+```yaml
+---
+status: active
+review_by: 2027-06-01
+---
+```
+
+`active` 表示当前规则，`proposed` 表示讨论中，`planned` 表示已确认待实施，`implemented` 表示已实施，`deprecated` 表示已废弃。已被替代的文档用 `superseded` 和项目相对路径 `superseded_by`。复核日期按 UTC 日历日计算，到期只提醒。扫描不完整时查看 `warnings`。
+
+关键词与标识符匹配程度相同时，当前任务直接引用、项目规范和当前目录的资料获得优先级。待确认、待实施和废弃资料降低优先级但仍可检索。任务引用只参与排序，不扩大 `--path` 或允许检索的目录。
+
 ## 查找来源并展开
 
 ```bash

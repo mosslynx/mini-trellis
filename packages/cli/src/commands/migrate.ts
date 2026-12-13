@@ -51,7 +51,8 @@ import {
   scrubLegacyTrellisPiSettings,
   scrubManagedMarkdownBlock,
   type ScrubResult,
-  commandMatchesDeletedPath,
+  hasMatchingHooksJson,
+  matchHookInDir,
 } from "../utils/uninstall-scrubbers.js";
 import {
   TRELLIS_BLOCK_END,
@@ -60,6 +61,7 @@ import {
 import { AI_TOOLS, type AITool } from "../types/ai-tools.js";
 import {
   hashContent,
+  MANIFEST_PATH,
   updateManifestForTemplates,
 } from "../utils/managed-manifest.js";
 import { collectTrellisScriptTemplates } from "../templates/extract.js";
@@ -99,6 +101,48 @@ export interface MigratePlan {
 }
 
 /**
+ * Single source of truth for wildcard-scanned nested-JSON legacy hook hosts.
+ * Deletion (`SCAN_RULES`), detection (`legacyHostPlatforms`), and scrubbing
+ * (`scrubLegacyHostConfig`) all derive from these definitions so removed hook
+ * scripts cannot leave dangling command registrations behind.
+ */
+const NESTED_HOOK_SCAN_HOSTS = [
+  {
+    platform: "claude-code" as const,
+    hooksDir: ".claude/hooks",
+    configPath: ".claude/settings.json",
+    sessionStart: ".claude/hooks/session-start.py",
+    matchFile: (name: string) => /^(?:inject-.*|statusline)\.py$/.test(name),
+  },
+  {
+    platform: "codex" as const,
+    hooksDir: ".codex/hooks",
+    configPath: ".codex/hooks.json",
+    sessionStart: ".codex/hooks/session-start.py",
+    matchFile: (name: string) => /^inject-.*\.py$/.test(name),
+  },
+  {
+    platform: "codebuddy" as const,
+    hooksDir: ".codebuddy/hooks",
+    configPath: ".codebuddy/settings.json",
+    sessionStart: ".codebuddy/hooks/session-start.py",
+    matchFile: (name: string) => /^(?:inject-.*|statusline)\.py$/.test(name),
+  },
+] as const;
+
+const ZCODE_LEGACY_HOOK_FILES = [
+  "inject-workflow-state.py",
+  "inject-subagent-context.py",
+  "inject-shell-session-context.py",
+  "statusline.py",
+] as const;
+
+const ZCODE_LEGACY_HOOKS = [
+  ".zcode/hooks/session-start.py",
+  ...ZCODE_LEGACY_HOOK_FILES.map((name) => `.zcode/hooks/${name}`),
+];
+
+/**
  * Trellis entry names that mini-trellis does not ship. Each rule is scoped to
  * one directory so a stray user file elsewhere can never match. Note that
  * `.opencode/lib/trellis-context.js` is deliberately NOT listed: mini-trellis
@@ -122,12 +166,7 @@ const SCAN_RULES: { dir: string; match: (name: string) => boolean }[] = [
   { dir: ".claude/agents", match: (n) => /^trellis-.*\.md$/.test(n) },
   { dir: ".claude/commands", match: (n) => n === "trellis" },
   { dir: ".claude/skills", match: (n) => n.startsWith("trellis-") },
-  {
-    dir: ".claude/hooks",
-    match: (n) => /^(?:inject-.*|statusline)\.py$/.test(n),
-  },
   { dir: ".codex/agents", match: (n) => /^trellis-.*\.toml$/.test(n) },
-  { dir: ".codex/hooks", match: (n) => /^inject-.*\.py$/.test(n) },
   { dir: ".codebuddy/agents", match: (n) => /^trellis-.*\.md$/.test(n) },
   { dir: ".codebuddy/commands", match: (n) => n === "trellis" },
   { dir: ".codebuddy/skills", match: (n) => n.startsWith("trellis-") },
@@ -136,15 +175,12 @@ const SCAN_RULES: { dir: string; match: (name: string) => boolean }[] = [
   { dir: ".zcode/skills", match: (n) => n.startsWith("trellis-") },
   {
     dir: ".zcode/hooks",
-    match: (n) =>
-      /^(?:inject-(?:workflow-state|subagent-context|shell-session-context)|statusline)\.py$/.test(
-        n,
-      ),
+    match: (n) => (ZCODE_LEGACY_HOOK_FILES as readonly string[]).includes(n),
   },
-  {
-    dir: ".codebuddy/hooks",
-    match: (n) => /^(?:inject-.*|statusline)\.py$/.test(n),
-  },
+  ...NESTED_HOOK_SCAN_HOSTS.map(({ hooksDir, matchFile }) => ({
+    dir: hooksDir,
+    match: matchFile,
+  })),
   { dir: ".opencode/agents", match: (n) => /^trellis-.*\.md$/.test(n) },
   { dir: ".opencode/commands", match: (n) => n === "trellis" },
   { dir: ".opencode/skills", match: (n) => n.startsWith("trellis-") },
@@ -175,7 +211,7 @@ const FIXED_DELETIONS = [
 ];
 
 /** Framework files migrate rewrites in place, shown as modifications. */
-const REWRITES = [`${DIR_NAMES.WORKFLOW}/config.yaml`, `${PATHS.SCRIPTS}/`];
+const TRELLIS_CONFIG = `${DIR_NAMES.WORKFLOW}/config.yaml`;
 
 /** Residue that survives the migration on purpose; printed after the run. */
 const PRESERVED = [`${PATHS.SPEC}/`, `${RESEARCH_REL}/`, `${PATHS.WORKSPACE}/`];
@@ -266,28 +302,6 @@ function platformsToReconfigure(cwd: string, deletions: string[]): AITool[] {
   return [...ids].sort();
 }
 
-const CLAUDE_LEGACY_HOOKS = [
-  ".claude/hooks/session-start.py",
-  ".claude/hooks/inject-workflow-state.py",
-  ".claude/hooks/inject-subagent-context.py",
-  ".claude/hooks/inject-shell-session-context.py",
-  ".claude/hooks/statusline.py",
-];
-
-const CODEX_LEGACY_HOOKS = [
-  ".codex/hooks/session-start.py",
-  ".codex/hooks/inject-workflow-state.py",
-  ".codex/hooks/inject-subagent-context.py",
-  ".codex/hooks/inject-shell-session-context.py",
-];
-
-const CODEBUDDY_LEGACY_HOOKS = CLAUDE_LEGACY_HOOKS.map((relative) =>
-  relative.replace(".claude/", ".codebuddy/"),
-);
-const ZCODE_LEGACY_HOOKS = CLAUDE_LEGACY_HOOKS.map((relative) =>
-  relative.replace(".claude/", ".zcode/"),
-);
-
 function readText(abs: string): string | null {
   try {
     return fs.readFileSync(abs, "utf-8");
@@ -328,40 +342,22 @@ export function legacyHostPlatforms(cwd: string): AITool[] {
       /* Invalid config is diagnosed before installation. */
     }
   }
-  const claude = readText(path.join(cwd, ".claude/settings.json"));
-  if (claude && /inject-|hooks\/statusline\.py/.test(claude)) {
-    ids.add("claude-code");
-  }
-  const codexHooks = readText(path.join(cwd, ".codex/hooks.json"));
-  if (codexHooks && /inject-/.test(codexHooks)) ids.add("codex");
-  const codebuddy = readText(path.join(cwd, ".codebuddy/settings.json"));
-  if (codebuddy) {
-    try {
-      const value = JSON.parse(codebuddy) as {
-        hooks?: Record<string, { hooks?: { command?: unknown }[] }[]>;
-      };
-      if (
-        Object.values(value?.hooks ?? {}).some(
-          (groups) =>
-            Array.isArray(groups) &&
-            groups.some(
-              (group) =>
-                Array.isArray(group?.hooks) &&
-                group.hooks.some(
-                  (hook) =>
-                    typeof hook?.command === "string" &&
-                    commandMatchesDeletedPath(
-                      hook.command,
-                      CODEBUDDY_LEGACY_HOOKS.slice(1),
-                    ),
-                ),
-            ),
-        )
+  for (const {
+    platform,
+    configPath,
+    hooksDir,
+    matchFile,
+  } of NESTED_HOOK_SCAN_HOSTS) {
+    const content = readText(path.join(cwd, configPath));
+    if (
+      content &&
+      hasMatchingHooksJson(
+        content,
+        [matchHookInDir(hooksDir, matchFile)],
+        "nested",
       )
-        ids.add("codebuddy");
-    } catch {
-      /* Invalid config is diagnosed before installation. */
-    }
+    )
+      ids.add(platform);
   }
   const pi = readText(path.join(cwd, ".pi/settings.json"));
   if (
@@ -416,7 +412,13 @@ export function buildMigratePlan(cwd: string): MigratePlan {
   return {
     deletions,
     reconfigure: [...reconfigure].sort(),
-    rewrites: REWRITES,
+    rewrites: [
+      ...(fs.existsSync(path.join(cwd, MANIFEST_PATH)) &&
+      fs.existsSync(path.join(cwd, TRELLIS_CONFIG))
+        ? []
+        : [TRELLIS_CONFIG]),
+      `${PATHS.SCRIPTS}/`,
+    ],
     dropsVersion: fs.existsSync(path.join(cwd, DIR_NAMES.WORKFLOW, ".version")),
     rewritesAgents:
       agentsHasManagedBlock(cwd) || reconfigure.has("antigravity"),
@@ -451,40 +453,31 @@ function scrubLegacyHostConfig(
         before,
       );
   }
-  if (platforms.includes("claude-code")) {
-    const rel = ".claude/settings.json";
-    const abs = path.join(cwd, rel);
+  for (const {
+    platform,
+    hooksDir,
+    configPath,
+    sessionStart,
+    matchFile,
+  } of NESTED_HOOK_SCAN_HOSTS) {
+    if (!platforms.includes(platform)) continue;
+    const abs = path.join(cwd, configPath);
     const before = readText(abs);
     if (before !== null) {
       rewriteScrubbed(
         abs,
-        scrubHooksJson(before, CLAUDE_LEGACY_HOOKS, "nested"),
+        scrubHooksJson(
+          before,
+          [sessionStart, matchHookInDir(hooksDir, matchFile)],
+          "nested",
+        ),
         before,
       );
     }
-  }
-  if (platforms.includes("codebuddy")) {
-    const abs = path.join(cwd, ".codebuddy/settings.json");
-    const before = readText(abs);
-    if (before !== null)
-      rewriteScrubbed(
-        abs,
-        scrubHooksJson(before, CODEBUDDY_LEGACY_HOOKS, "nested"),
-        before,
-      );
   }
 
   let codexUserToml = "";
   if (platforms.includes("codex")) {
-    const hooks = path.join(cwd, ".codex/hooks.json");
-    const beforeHooks = readText(hooks);
-    if (beforeHooks !== null) {
-      rewriteScrubbed(
-        hooks,
-        scrubHooksJson(beforeHooks, CODEX_LEGACY_HOOKS, "nested"),
-        beforeHooks,
-      );
-    }
     const toml = readText(path.join(cwd, ".codex/config.toml"));
     if (toml !== null) {
       const scrubbed = scrubCodexConfigToml(toml);
@@ -662,15 +655,16 @@ async function promptTasksDisposition(): Promise<TasksDisposition> {
 }
 
 /** Write the files a fresh mini-trellis project would have. */
-async function installMemoryLayer(cwd: string): Promise<void> {
+async function installMemoryLayer(
+  cwd: string,
+  replaceConfig: boolean,
+): Promise<void> {
   setWriteMode("force");
   await copyTrellisDir("scripts", path.join(cwd, PATHS.SCRIPTS), {
     executable: true,
   });
-  await writeFile(
-    path.join(cwd, DIR_NAMES.WORKFLOW, "config.yaml"),
-    configYamlTemplate,
-  );
+  if (replaceConfig)
+    await writeFile(path.join(cwd, TRELLIS_CONFIG), configYamlTemplate);
 
   // Seeds are created only when absent, so an existing spec index or research
   // inbox keeps whatever the user wrote in it.
@@ -742,12 +736,32 @@ export async function migrate(options: MigrateOptions = {}): Promise<void> {
 
   renderPlan(cwd, plan, converge);
   const context = resolvePlatformOptions(cwd, plan.reconfigure, options);
+  const root = fs.realpathSync(cwd);
+  for (const file of [
+    ...collectTrellisScriptTemplates().keys(),
+    TRELLIS_CONFIG,
+    MANIFEST_PATH,
+  ]) {
+    assertSafeManagedPath(root, file, { followLeaf: true });
+  }
+  for (const { platform, configPath } of NESTED_HOOK_SCAN_HOSTS) {
+    if (!plan.reconfigure.includes(platform)) continue;
+    const config = assertSafeManagedPath(root, configPath, {
+      followLeaf: true,
+    });
+    if (!fs.existsSync(config)) continue;
+    const value: unknown = JSON.parse(fs.readFileSync(config, "utf8"));
+    if (!value || typeof value !== "object" || Array.isArray(value))
+      throw new Error("Invalid host configuration: " + configPath);
+  }
   if (plan.reconfigure.includes("antigravity"))
     assertSafeManagedPath(fs.realpathSync(cwd), FILE_NAMES.AGENTS, {
       followLeaf: true,
     });
   for (const relative of plan.deletions) {
     if (
+      relative.startsWith(".claude/") ||
+      relative.startsWith(".codex/") ||
       relative.startsWith(".codebuddy/") ||
       relative.startsWith(".opencode/") ||
       relative.startsWith(".zcode/") ||
@@ -811,7 +825,7 @@ export async function migrate(options: MigrateOptions = {}): Promise<void> {
   const codexUserToml = scrubLegacyHostConfig(cwd, plan.reconfigure);
   // Delete first so the install pass never writes a file this plan removes.
   executePlan(cwd, plan);
-  await installMemoryLayer(cwd);
+  await installMemoryLayer(cwd, plan.rewrites.includes(TRELLIS_CONFIG));
   if (plan.rewritesAgents) rewriteAgentsMd(cwd);
   for (const id of plan.reconfigure) {
     setWriteMode("force");
@@ -828,8 +842,12 @@ export async function migrate(options: MigrateOptions = {}): Promise<void> {
   updateManifestForTemplates(cwd, templates);
 
   const report = convergeTasks(cwd, converge, disposition);
-  if (report.preservedTaskRecords.length) console.log(`Kept ${report.preservedTaskRecords.length} mini-trellis Markdown task record(s).`);
-  if (report.currentTaskPointerCleared) console.log("Cleared the pointer to a migrated legacy task directory.");
+  if (report.preservedTaskRecords.length)
+    console.log(
+      `Kept ${report.preservedTaskRecords.length} mini-trellis Markdown task record(s).`,
+    );
+  if (report.currentTaskPointerCleared)
+    console.log("Cleared the pointer to a migrated legacy task directory.");
 
   console.log();
   console.log(

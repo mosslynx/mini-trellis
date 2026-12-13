@@ -2,6 +2,12 @@
 
 Update the CLI and project integration from the project root. Before changing managed files, back up custom configuration and knowledge, including Git-ignored files.
 
+## Local fork
+
+A `-local` build requires an explicit tag to switch to npm. Rebuild the source with `pnpm build`. In the target project inspect `tasks` in `mini-trellis refresh --dry-run --json` for formats, counts, legacy selection and issues. Run `mini-trellis refresh` and `mini-trellis doctor --json`. A legacy `.current-task` is a candidate only. Use `task select <id>` in the intended session. Refresh attempts to restore managed files on a caught write error. Check backups after an abrupt exit.
+
+Use `upgrade --tag <tag-or-version>` only to switch to npm. Local task, permission and document commands may become unavailable. The default channels below apply to published builds.
+
 ## Upgrade the CLI and refresh a project
 
 ```bash
@@ -49,6 +55,8 @@ Use `1` to return to V1. A switch requires the replaced plugin assets to be unch
 ## Uninstall from a project
 
 **Uninstall deletes all of `.trellis/`, including spec, research, and journals, along with managed integration files.** Save the knowledge and custom configuration you want to keep before continuing.
+
+The `--yes` check covers uncommitted, ignored and unverifiable tasks, plans, attachments and knowledge documents. Untracked starter files identical to the shipped templates are reproducible.
 
 ```bash
 mini-trellis uninstall --dry-run

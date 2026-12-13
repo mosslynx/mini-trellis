@@ -25,6 +25,8 @@ export { discoverDocs, resolveProjectRoot } from "./docs.js";
 export { recallMem, readMemRefs } from "./recall.js";
 
 export { parseDocLineage, resolveSupersededBy } from "./lineage.js";
+export { checkKnowledge } from "./check.js";
+export type { KnowledgeIssue, KnowledgeReport } from "./check.js";
 
 export { listMemProjects } from "./projects.js";
 
@@ -56,8 +58,10 @@ export type {
   ExtractMemDialogueOptions,
   ListMemProjectsOptions,
   RecallSourceKind,
+  RecallScope,
   RecallStrength,
   RecallHit,
+  NoteStatus,
   RecallResult,
   RecallMemOptions,
   RecallRead,

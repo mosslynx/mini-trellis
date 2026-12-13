@@ -7,7 +7,13 @@
  * reads channel events.
  */
 
-export const MEM_SOURCE_KINDS = ["claude", "codex", "opencode", "pi", "antigravity"] as const;
+export const MEM_SOURCE_KINDS = [
+  "claude",
+  "codex",
+  "opencode",
+  "pi",
+  "antigravity",
+] as const;
 export type MemSourceKind = (typeof MEM_SOURCE_KINDS)[number];
 export type MemSourceFilter = MemSourceKind | "all";
 export type MemPhase = "brainstorm" | "implement" | "all";
@@ -236,12 +242,23 @@ export type LineageFault =
   | "cycle"
   | "bounded";
 
+/** Optional local note lifecycle mark or archive location. */
+export type NoteStatus =
+  | "active"
+  | "proposed"
+  | "planned"
+  | "implemented"
+  | "superseded"
+  | "deprecated"
+  | "archived";
+
 /**
  * One recall hit. The same shape covers a document section and a dialogue
  * window, so a caller renders either without knowing which store it came from.
- * Unknown fields are omitted rather than invented.
+ * Unknown fields are omitted.
  */
 export interface RecallHit {
+  journal?: boolean;
   sourceKind: RecallSourceKind;
   /** Passed back to `readMemRefs` to expand this hit. */
   ref: string;
@@ -258,11 +275,8 @@ export interface RecallHit {
   /** The query terms that matched, strongest first. */
   matchedTerms: string[];
   strength: RecallStrength;
-  /**
-   * `archived` for research archive / migrated legacy hits;
-   * `superseded` when a local lineage mark says so. Otherwise omitted.
-   */
-  status?: "archived" | "superseded";
+  /** Recognized lifecycle mark or archive status, when available. */
+  status?: NoteStatus;
   /**
    * Repo-relative successor when `superseded_by` resolves to a different
    * allowed in-project Markdown file. The successor body is not copied here.
@@ -276,7 +290,9 @@ export interface RecallHit {
   sourceTime?: string;
 }
 
+export type RecallScope = "all" | "docs" | "history";
 export interface RecallResult {
+  source: RecallScope;
   /** Ranked hits, capped at the requested limit. */
   hits: RecallHit[];
   /** Hits found before the cap. */
@@ -289,8 +305,11 @@ export interface RecallResult {
 }
 
 export interface RecallMemOptions {
-  /** docs skips dialogue discovery, archive/legacy, journals and task history. */
-  source?: "all" | "docs";
+  /** Existing task references are tie breakers, never additional discovery roots. */
+  preferredPaths?: readonly string[];
+  /** Defaults to mixed recall. The docs API retains its current-only default. */
+  source?: RecallScope;
+  currentOnly?: boolean;
   /** Restrict document discovery to this project-relative file or directory. */
   path?: string;
   query: string;
@@ -314,8 +333,8 @@ export interface RecallRead {
   /** Set when the source moved or changed since the ref was built. */
   changed?: boolean;
   truncated?: boolean;
-  /** Present when the document carries a superseded lineage mark. */
-  status?: "superseded";
+  /** Recognized lifecycle mark or archive status, when available. */
+  status?: NoteStatus;
   /** Successor path only. Omitted when the target cannot be followed. */
   supersededBy?: string;
   lineageFault?: LineageFault;

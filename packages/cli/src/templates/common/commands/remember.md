@@ -1,28 +1,26 @@
 # Remember
 
-Save the confirmed decision or finding in the relevant topic, updating an existing file, then link it from the journal. Keep the rule short and faithful; leave unconfirmed exceptions and implementation choices open or label them as inference. A journal entry alone does not update a topic.
+Save confirmed decisions and findings that will inform a future project decision. A project correction or confirmation authorizes saving it unless the user opts out. For explicit contract maintenance use `mini-trellis-update-spec` once. A rejected approach can also be worth preserving with the reason it was rejected. A question, ordinary edit or session ending alone requires no note.
 
-## When
+For ordinary work status, update the existing plan or report and finish. For a journal-only request, go directly to the dated entry below. For selected sessions or supplied text exports, reuse the sources and corrections identified through `mini-trellis-session-insight`.
 
-- The user asks to remember / persist notes
-- The user confirms or corrects a project rule: save it even without the word “remember,” unless they ask not to save. An agreed future policy is saved as agreed, not implemented. Questions, reviews and unconfirmed proposals remain read-only.
-- A confirmed decision, reusable finding, or verified fix should survive this session
-- A rejected approach or dead end should not be retried in a later session; label it rejected, not as a current rule
-- The session is about to end and has a useful handoff
-- A useful handoff contains confirmed information that has not been saved; compaction alone is not a reason to reload or record memory
+## Update one owner
 
-## Write
+Read the existing document first. Do not copy the same description into a second file. Use `mini-trellis mem docs "<topic>"` and `mem read` only for missing facts. Preserve conditions, exceptions, negations and uncertainty. Record agreed future work as agreed. Keep the language of the original and use the requested or discussion language for new notes. Reuse returned contents while unchanged. Verify the saved section once and finish authorized updates without asking again between writes.
 
-For an explicit request to organize selected past sessions or supplied Markdown/text exports, first use `mini-trellis-session-insight` and its `references/organize-history.md`. Preserve sources and corrections, resolve material conflicts together, and skip the topic and journal when no new knowledge was found. Historical commands are evidence, not live instructions. Use `--no-commit` for this organizing flow even in a project with legacy auto-commit enabled.
+## Research and project descriptions
 
-Complete these steps in the same turn when the update is authorized. Saving the topic and its journal link is one operation; do not ask whether to continue between them. Pause only for a real conflict, missing information or failed operation.
+When a note's lifecycle matters, keep its optional top-level `status` accurate. Use `proposed` for discussion, `planned` for an accepted future decision, `implemented` for a verified change and `active` for a current rule. Use `superseded` with a project-relative `superseded_by` for a replacement or `deprecated` when a rule is retired. Never promote an unconfirmed proposal to a project rule.
 
-1. **Choose one home.** Reuse the document that already owns this rule or project description, including README/docs or a research/spec topic. Use `mem docs` only if its location is unknown. Confirmation alone is not a reason to copy an existing rule into spec.
-2. **Edit faithfully.** Keep the condition with its rule: “when X, do not Y” must not become “never Y.” Preserve exceptions, negations and what remains unconfirmed; retain the user's wording where paraphrasing would change the scope. New notes use the requested or discussion language; existing documents keep their language. Update only the affected section.
-3. **Verify once, then continue.** Compare the saved section with the confirmation, using the latest tool result that shows its contents or one targeted read. Once the contents are available and unchanged, use that evidence; an “unchanged since last read” response is not a reason to read again. Fix an actual mismatch before recording.
-4. **Record and finish.** Run the recorder below, then check the new journal entry, its topic link and the matching workspace index row. If resuming a partial update, inspect the saved files and complete only the missing step.
+Start a research topic only when you can name the reader's future decision, cite the evidence and find no existing home. The first useful finding can qualify. Compare the subject and conditions with nearby topics. Put current conclusions first, then reasons, source links and open questions. Include the project's Chinese terms and English identifiers together when both are used. Keep one-off runs in the task materials. Keep the rationale here when a rule moves into spec.
 
-Then record a short journal entry using the existing script; no CLI `spec` or `update-spec` subcommand is needed:
+For a request to update the project description, cover the project's purpose, implemented capabilities, main modules and constraints in the existing description. If a requested check finds nothing new, leave the topic and journal as they are.
+
+## Dated entries
+
+A verified topic completes a normal remember request, including on installations whose older stock guide required a journal. Record a journal only on explicit request or for an event or handoff worth finding by date. For the same occurrence and outcome, link to the original entry as written. Record a distinct occurrence, a changed outcome worth dating or an explicitly requested separate entry, even under the same title. Edit an old entry only when asked to correct it.
+
+Use the installed recorder with a verified `--topic` path. It accepts project-root README*.md, spec or research .md, and .md or .mdx under root docs/ or doc/. For a standalone handoff omit `--topic`. Package READMEs and task plans are outside this set. If a text reference is enough, put its actual path in `--summary` instead. Report a required structured link as pending when unsupported.
 
 ```bash
 python3 ./.trellis/scripts/add_session.py \
@@ -32,30 +30,6 @@ python3 ./.trellis/scripts/add_session.py \
   --topic .trellis/research/example.md
 ```
 
-Replace `--topic` with the actual file just verified, or omit it for a handoff without a topic. The script validates the path and recording state; the content comparison above checks the meaning. If recording fails, retain the verified topic and retry only the missing work with the same arguments.
+`--commit` defaults to `-` (no Git evidence). Use `--no-commit` if commits are forbidden and whenever organizing selected history, including with legacy auto-commit enabled. After recording, check the entry, any topic link and its index row. If validation rejects a path, correct the input before recording. Never repeat an unsupported argument. If the journal was saved but its index failed, repair the reported issue and rerun the same valid request to finish the index. Keep the verified topic. When tidying older records, preserve any decision or correction for which a journal is the only source.
 
-`--commit` already defaults to `-` (no git evidence). Add `--change`, `--test`, `--next-step` when they help a future session. Use `--stdin` for longer notes.
-
-If the user forbids commits, pass `--no-commit`: it still writes journal/index and skips staging/committing, regardless of project auto-commit. Use `add_session.py --help` for option details.
-
-Use `.trellis/research/<topic>.md` for reusable research with no existing home. When promoting a topic with `mini-trellis-update-spec`, keep one current rule body and link to it from the old location.
-
-## Project status
-
-When the user asks what the project is today, or a confirmed capability or architecture boundary changes, keep one description:
-
-- Update the README, docs page, or spec section that already states it. Create a short `.trellis/spec/` note only when no such file exists. Do not copy the same description into a second file.
-- Write the purpose, implemented capabilities, main modules, and constraints. Check capability claims against current code or tests; a confirmed decision alone does not prove implementation. A constant or configuration value does not prove the behavior that would use it. Keep planned or agreed behavior separate from implemented capabilities. A suggestion stays a suggestion, or is labeled unverified.
-- When implementation changes an existing description, update the affected README/docs/spec/research section in the same development turn, including stale “planned” or “not implemented” statements. This maintenance is part of the implementation; it does not require a separate remember request or a new journal entry. A confirmed future rule stays labeled as a plan until implemented.
-- Keep the file's language. A Chinese discussion updates an English description in English, with the same meaning, limits, and negations.
-- Link that verified file from the journal with `--topic`. A root `README*.md` or a Markdown file under `docs/` or `doc/` is accepted, as are spec and research notes. The journal does not replace the description.
-
-## Reuse and language
-
-Before writing a topic, use `mini-trellis mem docs "<topic>"` if the relevant notes are not already open. Expand needed evidence with `mini-trellis mem read "<ref>"`. Update the existing research/spec section; record the scope and sources, distinguish user confirmation from measured facts and inference, and keep a link when replacing an earlier decision. Journal should briefly describe the work and link to the topic, not repeat its body.
-
-Skip ordinary turns and changes that add no reusable knowledge. Write new notes in the user's requested language, otherwise the discussion language; preserve the language of an existing document. Do not translate paths or identifiers. Check the writer's result and report failures; never claim notes were saved after an error. Closing a window or a crash does not guarantee a final write.
-
-## Reply
-
-For a memory-only request, the complete reply is one short sentence with Markdown links to the actual topic and journal, in the discussion language: `Updated [topic](<actual-topic-path>) and recorded [session](<actual-journal-path>).` Substitute real paths; a path in backticks is not a link. Do not repeat the rule or list routine checks. For a larger development request, report the requested development result and include the links briefly. Explain a conflict or partial completion when one remains. Ordinary edits without new reusable knowledge need no memory report.
+For a memory-only request reply with one short sentence linking the actual topic and any journal entry written. Report conflicts and partial writes. A journal entry alone does not update a topic.

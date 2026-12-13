@@ -24,6 +24,7 @@ import {
   setResolvedPythonCommand,
 } from "../../src/configurators/shared.js";
 import { setWriteMode } from "../../src/utils/file-writer.js";
+import { fileSymlink } from "../../../core/test/file-symlink.js";
 import { findTestPython } from "../helpers/python.js";
 import {
   buildManagedRemovalPlan,
@@ -101,8 +102,10 @@ describe("ZCode project assets", () => {
     await init({ codex: true, zcode: true, yes: true, user: "tester" });
     expect(fs.existsSync(path.join(cwd, ".zcode/skills"))).toBe(false);
     expect(fs.readdirSync(path.join(cwd, ".agents/skills")).sort()).toEqual([
+      "mini-trellis-plan",
       "mini-trellis-remember",
       "mini-trellis-session-insight",
+      "mini-trellis-task",
       "mini-trellis-update-spec",
     ]);
     expect(buildDoctorReport(cwd).platforms.sort()).toEqual(["codex", "zcode"]);
@@ -342,18 +345,21 @@ describe("ZCode project assets", () => {
     );
   });
 
-  it("preflights directories and external config symlinks without writing", async () => {
+  it("preflights directories without writing", async () => {
     fs.mkdirSync(path.join(cwd, CONFIG), { recursive: true });
     await expect(install()).rejects.toThrow(/regular file/);
     expect(fs.existsSync(path.join(cwd, ".trellis"))).toBe(false);
-    fs.rmdirSync(path.join(cwd, CONFIG));
+  });
+
+  it("preflights external config symlinks without writing", async ({ skip }) => {
+    fs.mkdirSync(path.dirname(path.join(cwd, CONFIG)), { recursive: true });
     const external = fs.mkdtempSync(
       path.join(os.tmpdir(), "mini-trellis-zcode-user-"),
     );
     try {
       const file = path.join(external, "config.json");
       fs.writeFileSync(file, "{}\n");
-      fs.symlinkSync(file, path.join(cwd, CONFIG));
+      fileSymlink(skip, file, path.join(cwd, CONFIG));
       await expect(install()).rejects.toThrow(/escapes project/);
       expect(runRefresh({ cwd, zcode: true }).ok).toBe(false);
       expect(fs.readFileSync(file, "utf8")).toBe("{}\n");
@@ -376,7 +382,7 @@ describe("ZCode project assets", () => {
 });
 
 describe("ZCode migration and removal", () => {
-  it("does not follow a replaced project config into user settings on uninstall", async () => {
+  it("does not follow a replaced project config into user settings on uninstall", async ({ skip }) => {
     await install();
     const external = fs.mkdtempSync(
       path.join(os.tmpdir(), "mini-trellis-zcode-user-"),
@@ -385,7 +391,7 @@ describe("ZCode migration and removal", () => {
       const target = path.join(external, "config.json");
       fs.writeFileSync(target, read(CONFIG));
       fs.unlinkSync(path.join(cwd, CONFIG));
-      fs.symlinkSync(target, path.join(cwd, CONFIG));
+      fileSymlink(skip, target, path.join(cwd, CONFIG));
       const before = fs.readFileSync(target, "utf8");
       await expect(uninstall({ yes: true })).rejects.toThrow(/escapes project/);
       expect(fs.readFileSync(target, "utf8")).toBe(before);

@@ -4,7 +4,7 @@ Examples of requests that may need earlier project knowledge. Use `mini-trellis 
 
 Patterns are grouped by the *intent* behind the phrasing, not the surface words. The same intent shows up in different languages and registers.
 
-Start with project-scoped `recall`. It returns source-linked excerpts from documents and past conversations. If an excerpt answers the question with its necessary conditions and negations, cite it and stop. Use `read` only for missing context; a hit is not a reason to repeat the query or run another search path.
+Read referenced files first. Use `mini-trellis mem docs` for missing project facts. Search project dialogue only for a missing conversation detail. If an excerpt answers the question with its necessary conditions and negations, cite it and stop. Use `read` only for missing context; a hit is not a reason to repeat the query or run another search path.
 
 ## Past-solution recall
 
@@ -43,7 +43,7 @@ The user resumed work after a gap and the context is implicit.
 - "我们上次做到哪了"
 - "接着昨天那个任务"
 
-Reach: check the active journal and current context first. If earlier details are missing, use `mini-trellis mem recall "<work topic or changed path>"`, then read only the refs needed to resume.
+Reach: check the current summary and `mini-trellis task context` first. If earlier details are missing, use `mini-trellis mem recall "<work topic or changed path>"`, then read only the refs needed to resume.
 
 ## Familiar-bug debugging
 
@@ -84,7 +84,7 @@ The user explicitly wants to look back at recent work — not as a forced step, 
 
 Reach: summarize from the current conversation first. If older context is needed, use `mini-trellis mem recall "<work topic>"` and read only the refs that fill a gap. Include source or file:line citations where useful.
 
-For an explicit recording request or a confirmed reusable decision, follow the host's remember guidance: update an existing spec/research topic, check the saved content, and link it from a brief journal entry. Summarizing alone does not turn unconfirmed ideas into decisions. Respect requests not to record; ordinary edits need no automatic note.
+For an explicit recording request or a confirmed reusable decision, follow the host's remember guidance: update an existing spec/research topic, check the saved content, and link it from a dated entry only on request or for a milestone or handoff. Summarizing alone does not turn unconfirmed ideas into decisions. Respect requests not to record; ordinary edits need no automatic note.
 
 ## Organize selected history into project knowledge
 

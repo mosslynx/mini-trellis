@@ -19,8 +19,11 @@
 
 import * as os from "node:os";
 import * as path from "node:path";
+import { selectedState } from "./task.js";
 
 import {
+  checkKnowledge,
+  resolveProjectRoot,
   extractMemDialogue,
   listMemProjects,
   listMemSessions,
@@ -55,6 +58,11 @@ export function parseArgv(argv: readonly string[]): Argv {
     const a = argv[i];
     if (a === undefined) continue;
     if (a.startsWith("--")) {
+      if (/^--(source|path)=/.test(a)) {
+        const eq = a.indexOf("=");
+        flags[a.slice(2, eq)] = a.slice(eq + 1);
+        continue;
+      }
       const key = a.slice(2);
       const next = argv[i + 1];
       if (next !== undefined && !next.startsWith("--")) {
@@ -306,9 +314,43 @@ function printMemoryResult<
   console.log(output);
 }
 
+function cmdCheck(argv: Argv): void {
+  const { cwd = process.cwd(), path: scope } = argv.flags;
+  if (
+    argv.positional.length ||
+    typeof cwd !== "string" ||
+    (scope !== undefined && typeof scope !== "string") ||
+    Object.keys(argv.flags).some((k) => !["json", "path", "cwd"].includes(k))
+  )
+    die("usage: mem check [--cwd DIR] [--path PATH] [--json]");
+  const report = checkKnowledge(cwd, scope);
+  if (argv.flags.json) {
+    console.log(JSON.stringify(report, null, 2));
+    return;
+  }
+  console.log(
+    `${report.counts.documents} documents, ${report.issues.length} findings${report.incomplete ? " (incomplete)" : ""}`,
+  );
+  for (const item of report.issues)
+    console.log(
+      `[${item.kind}] ${item.path}${item.line ? ":" + item.line : ""} — ${item.detail}${item.related ? " (" + item.related + ")" : ""}`,
+    );
+  printWarnings(report.warnings);
+}
+
 function cmdRecall(argv: Argv): void {
   const documentsOnly = argv.cmd === "docs";
-  if (argv.flags.path !== undefined && typeof argv.flags.path !== "string")
+  const source = argv.flags.source ?? (documentsOnly ? "docs" : "all");
+  if (source !== "docs" && source !== "history" && source !== "all")
+    die("--source requires docs, history or all");
+  if (documentsOnly && source !== "docs")
+    die("mem docs only supports --source docs");
+  if (source === "history" && argv.flags.path !== undefined)
+    die("--source history cannot be combined with --path");
+  if (
+    argv.flags.path !== undefined &&
+    (typeof argv.flags.path !== "string" || !argv.flags.path.trim())
+  )
     die("--path requires a project-relative file or directory");
   const query = argv.positional.join(" ");
   if (!query) die("usage: recall <query>");
@@ -323,8 +365,18 @@ function cmdRecall(argv: Argv): void {
   const platform = buildFilter(argv.flags).platform;
   if (argv.flags.global)
     die("recall is project-scoped; use --cwd to select a project");
+  let preferredPaths: string[] | undefined;
+  if (source !== "history" && argv.flags.path === undefined) {
+    try {
+      preferredPaths = selectedState(resolveProjectRoot(cwd).root)?.references;
+    } catch {
+      /* A broken selection must not block independent document lookup. */
+    }
+  }
   const result = recallMem({
-    source: documentsOnly ? "docs" : "all",
+    preferredPaths,
+    source,
+    currentOnly: documentsOnly,
     path: typeof argv.flags.path === "string" ? argv.flags.path : undefined,
     query,
     cwd,
@@ -335,6 +387,10 @@ function cmdRecall(argv: Argv): void {
   printMemoryResult(result, result.hits, maxChars, (value) => {
     if (argv.flags.json) return JSON.stringify(value);
     const lines: string[] = [];
+    if (source === "all" && argv.flags.path)
+      lines.push(
+        "(--path limits documents only. Project dialogue is included.)",
+      );
     if (value.incomplete) lines.push("(search incomplete — see warnings)");
     if (value.truncated)
       lines.push("(results limited by count or output budget)");
@@ -358,7 +414,7 @@ function cmdRecall(argv: Argv): void {
             : "";
       const fault = hit.lineageFault ? `  lineage ${hit.lineageFault}` : "";
       lines.push(
-        `\n[${hit.sourceKind}] ${where}${hit.section ? `  § ${hit.section}` : ""}  ${hit.strength}${lineage}${fault}`,
+        `\n[${hit.journal ? "journal" : hit.sourceKind}] ${where}${hit.section ? `  § ${hit.section}` : ""}  ${hit.strength}${lineage}${fault}`,
       );
       if (hit.successorExcerpt)
         lines.push(`  successor: ${hit.successorExcerpt}`);
@@ -395,7 +451,7 @@ function cmdRead(argv: Argv): void {
           ? read.supersededBy
             ? `superseded by: ${read.supersededBy}`
             : "superseded"
-          : undefined;
+          : read.status;
       const fault = read.lineageFault
         ? `lineage ${read.lineageFault}`
         : undefined;
@@ -585,6 +641,7 @@ function cmdHelp(): void {
   console.log(`mini-trellis mem — list/search Claude/Codex/OpenCode/Pi/Antigravity sessions
 
 commands:
+  check [--path PATH]           inspect local Markdown, links, duplicates and rule candidates (read-only)
   docs <query> [--path PATH]     find project documents only; excludes archive/legacy, journals and tasks
   recall <query>                find project documents and past dialogue (default 3 hits)
   read <ref...>                 expand refs copied from recall (one batch budget)
@@ -601,6 +658,7 @@ flags:
   --since YYYY-MM-DD                     inclusive lower bound
   --until YYYY-MM-DD                     inclusive upper bound
   --global                               include all projects (default: cwd-scoped)
+  --source docs|history|all             recall sources (default all). --path limits documents only
   --cwd <path>                           override the project cwd
   --limit N                              cap output (default 50)
   --grep KW                              extract / context: filter turns by keyword (multi-token AND)
@@ -643,6 +701,8 @@ export function runMem(args: readonly string[]): void {
     return cmdHelp();
   }
   switch (argv.cmd) {
+    case "check":
+      return cmdCheck(argv);
     case "list":
       return cmdList(argv);
     case "search":

@@ -1,6 +1,6 @@
 # Agent setup
 
-All listed integrations can use project Markdown. Startup delivery, raw conversation reading, and compact recovery depend on the platform. This page covers v0.4.1.
+All listed integrations can use project Markdown. Startup delivery, raw conversation reading, and compact recovery depend on the platform. This page covers v0.5.0-local.
 
 ## Capabilities
 
@@ -213,6 +213,10 @@ mini-trellis doctor
 The integration shares remember, session-insight, and update-spec with Codex and ZCode under `.agents/skills/`. Use `/mini-trellis-remember` to save a decision and `mini-trellis mem recall <query>` to find the project rule in a later session.
 
 The project `.agents/hooks.json` registers `mini-trellis-session-start`. Check the group in `/hooks` in the CLI or in the desktop Customizations panel, then open a new session. `doctor` reports the installed registration and the last observed execution.
+
+In `agy`, ask the agent to run `mini-trellis task select <id-or-path>` and confirm with `mini-trellis status`. The conversation selection takes precedence over `MINI_TRELLIS_TASK_FILE`. Clearing the selection restores that fallback if still set. In Windows tests with `agy 1.5.30`, agent commands received the conversation ID. Manual `!` commands lacked it. Use `mini-trellis task context <id-or-path>` for manual checks.
+
+For existing projects, preview and run `mini-trellis refresh --antigravity`. Enable both `SessionStart` and `PreInvocation` in the group. Before the first model call on resume, the hook checks the current task and sends a new preview only if it changed. It invalidates earlier context when the selection is cleared or completed. After `/compact` it restores context once per checkpoint. On clients without a conversation ID or invocation hook, check the original explicitly.
 
 Current builds use `.agents/` and support `SessionStart`. CLI 1.5.4 and later include `cwd`. For earlier payloads, the mounted workspace paths must resolve to the same initialized project. On older builds that only discover `.agent/skills` or lack `SessionStart`, open the project root and ask the agent to use `AGENTS.md` or read the shared skill by path. See the [Antigravity skills](https://antigravity.google/docs/skills) and [hooks](https://antigravity.google/docs/hooks) references.
 

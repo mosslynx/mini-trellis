@@ -64,19 +64,39 @@ Then confirm a correction to 4 total attempts for idempotent transient failures,
 
 Task management is built into the CLI and uses existing agent integrations. No separate Taskmaster skill is required. Create a task only for multi-step file changes that need follow-up. Business requirements stay in their owning documents; the task stores goals, scope, references, completion conditions, steps, and actual check results.
 
-Creation defaults to inspection only. Use `--implement` or `task permission <id> implement` only to record permission already given by the user. `pause` stops the whole task; `step-pause <id> <number>` stops affected steps. `resume` and `step-resume` do not change permission. Continue only work known to be unaffected, not steps depending on paused work.
+Creation defaults to inspection only. Use `--implement` or `task permission <id> implement` only to record permission already given by the user. `pause` stops the whole task. While the task is paused, a request to “continue” alone calls for a status report. Wait for an explicit request to lift the pause. `step-pause <id> <number>` stops individual steps. Only independent work can proceed. `resume` and `step-resume` do not change implementation permission.
 
 Discussion does not change requirements. Keep unadopted ideas only in the conversation summary, explicitly marked unadopted. If the result disappoints the user, establish the gap and discuss a correction before treating a proposal as adopted. Interpret continuation requests in context; ask when adoption is unclear.
 
-After explicit adoption, update the business document and affected active documents, keeping archives. Use `task show <id>` to prepare a revised task Markdown with the same ID and structure, then run:
+After explicit adoption, update the business document and affected active documents, keeping archives. Read `revision` and `markdown` together with `task snapshot <id>`. Save the Markdown as a temporary proposal. Preserve existing step titles and order. Declare all affected checks and any appended steps in `--affected`. Submit with the snapshot revision.
 
 ```bash
-mini-trellis task adopt <id> --from revised-task.md --reason "Decision explicitly adopted by the user" --affected 1,2
+mini-trellis task adopt <id> --base <revision> --from revised-task.md --reason "Decision explicitly adopted by the user" --affected 1,2
 ```
 
 Affected step numbers refer to the replacement. The command preserves the previous task in History, resets affected checks, and sets inspection-only permission with the task paused. The agent updates business documents; the command does not interpret or edit references. If implementation was explicitly authorized too, record that permission and resume; otherwise stop after updating records. Preserve existing code until authorized implementation determines what to reuse or replace.
 
+Before a long check, save `task revision <id>`. Pass `--base <revision>` to `step-complete`, `step-fail` or `complete`. The digest includes history. On conflict recheck scope, permission and evidence before preparing another update. Substituting a fresh revision can overwrite another decision.
+
 `step-complete --passed --result "actual result"` records a check; it does not run tests. Use `step-fail` for failures; retries preserve old failures. Finish with `task complete <id> --result "completion conditions verified"` only after all steps pass. Startup restores a short current summary. `show` omits History; `show --history` explicitly expands it. Do not maintain duplicate progress in journals or another task ledger.
+
+### Step dependencies, file changes and continuation
+
+```bash
+mini-trellis task create --title verify-docs --goal "Review docs" --scope "docs/" --reference docs/contract.md --done "Examples match the contract" --step "Check contract" --check "Verify clauses" --step "Review examples" --check "Compare each example" --depends 2=1 --watch 1=docs/contract.md
+mini-trellis task context verify-docs
+mini-trellis status
+```
+
+Only declared prerequisites block a step. `--depends 3=1,2` requires steps 1 and 2 to pass first. Prerequisites must have lower numbers. On adoption, invalidation follows declared dependencies and preserves unrelated results. Existing tasks need no migration. Refresh all participating clients before adding these optional fields because older readers cannot parse them.
+
+Repeat `--watch number=project-relative-path` for up to 32 regular files per task, each up to 4 MiB. Use forward slashes. Passing a check saves a content digest. Later changes, missing files or unreadable inputs flag affected steps in `task context` and `status` and block completion. Previews leave the original untouched. Restarting a check resets stale results and preserves past evidence in history. Completed tasks retain their historical outcomes. Ordinary `--reference` paths provide context and ranking hints.
+
+After `step-start` in an identified Codex, Claude Code or Antigravity session, the local runtime saves hashes of the task and its fields. Submitting the result in that session checks the starting revision by default. A conflict can then identify changes to fields such as permission or scope. Pass `--base` explicitly for other sessions, standalone terminals or long checks. Review the original and the evidence on conflict. Use `doctor` to inspect possible interrupted writers before handling a leftover lock.
+
+### Recovery prompts
+
+Set `MINI_TRELLIS_PROMPT` in the client environment. Choose `compact` for task facts, `standard` for the default or `enhanced` for additional tool and command guidance when space permits. Set `MINI_TRELLIS_TASK_BUDGET` to 450–1600 characters for the task block. Defaults are 600 in compact mode and 850 otherwise. The host still limits the full hook. Permission, pauses, failures, dependencies and the required check take priority. If essential constraints do not fit, stop and read the original.
 
 ## More guides
 

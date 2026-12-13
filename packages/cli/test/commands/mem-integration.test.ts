@@ -47,8 +47,8 @@ const { runMem } = await import("../../src/commands/mem.js");
 
 const CLAUDE_PROJECTS = nodePath.join(fakeHome, ".claude", "projects");
 const PI_SESSIONS = nodePath.join(fakeHome, ".pi", "agent", "sessions");
-const projectCwd = "/tmp/mem-int-project";
-const encodedCwd = projectCwd.replace(/[/_]/g, "-");
+const projectCwd = nodePath.join(fakeHome, "mem-int-project");
+const encodedCwd = projectCwd.replace(/[/\\:_.]/g, "-");
 const projectDir = nodePath.join(CLAUDE_PROJECTS, encodedCwd);
 const sessionId = "deadbeef-1234-5678-9abc-def012345678";
 const sessionFile = nodePath.join(projectDir, `${sessionId}.jsonl`);
@@ -180,6 +180,7 @@ describe("runMem subcommand integration", () => {
   const noop = (): void => {};
 
   beforeEach(() => {
+    nodeFs.mkdirSync(nodePath.join(projectCwd, ".git"), { recursive: true });
     nodeFs.mkdirSync(projectDir, { recursive: true });
     seedClaudeSession();
     logs = [];
@@ -699,7 +700,7 @@ describe("runMem subcommand integration", () => {
     const joined = logs.join("\n");
     expect(joined).toContain("active projects");
     // Our seeded session has cwd=projectCwd, which should appear.
-    expect(joined).toContain(projectCwd);
+    expect(joined).toContain(nodePath.join("~", "mem-int-project"));
   });
 
   it("projects --json: emits an array of {cwd, sessions, by_platform, ...}", () => {

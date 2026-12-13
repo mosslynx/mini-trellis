@@ -55,6 +55,10 @@ export function resolveUpgradeTag(
     return requestedTag;
   }
 
+  if (currentVersion.includes("-local"))
+    throw new Error(
+      "Local build: rebuild from source and run mini-trellis refresh. Use --tag only to explicitly switch to npm.",
+    );
   if (currentVersion.includes("-beta")) return "beta";
   if (currentVersion.includes("-rc")) return "rc";
   return "latest";
@@ -170,6 +174,10 @@ export async function upgrade(
   runner: SpawnRunner = spawnSync,
 ): Promise<void> {
   const plan = buildUpgradeCommand(options);
+  if (VERSION.includes("-local"))
+    console.warn(
+      "Switching to npm can replace the local CLI and hooks. Local v1 tasks, permissions, session recovery and mem docs may become unavailable.",
+    );
   const cwd = process.cwd();
   const refreshProject = hasProjectInstallation(cwd);
 

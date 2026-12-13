@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { vi, afterEach, beforeEach, expect, it } from "vitest";
 import { createTask, taskStartupContext } from "../../src/commands/task.js";
 import {
   buildTasksConvergePlan,
@@ -10,8 +10,12 @@ import {
 
 let root: string;
 beforeEach(() => {
+  vi.stubEnv("CODEX_THREAD_ID", "isolated-session");
+  vi.stubEnv("CLAUDE_CODE_SESSION_ID", "");
+
   root = fs.mkdtempSync(path.join(os.tmpdir(), "task-migrate-"));
 });
+afterEach(() => vi.unstubAllEnvs());
 afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
 
 it("keeps Markdown task records and their selection while migrating legacy directories", () => {

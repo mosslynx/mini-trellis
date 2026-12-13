@@ -20,3 +20,11 @@ delete process.env.CURSOR_PROJECT_DIR;
 delete process.env.GEMINI_PROJECT_DIR;
 delete process.env.KIRO_PROJECT_DIR;
 delete process.env.COPILOT_PROJECT_DIR;
+
+delete process.env.ZCODE_PROJECT_DIR;
+delete process.env.CODEX_PROJECT_DIR;
+delete process.env.TRAE_PROJECT_DIR;
+delete process.env.CODEX_THREAD_ID;
+delete process.env.CLAUDE_CODE_SESSION_ID;
+delete process.env.ANTIGRAVITY_CONVERSATION_ID;
+delete process.env.MINI_TRELLIS_TASK_FILE;

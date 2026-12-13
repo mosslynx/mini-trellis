@@ -10,10 +10,19 @@
 
 ## 安装 CLI
 
+本地定制版需要 pnpm 10 或更新版本。在源码目录的上级目录运行下列命令。`npm link` 会将全局命令指向这份构建。只在本仓库试用时，可跳过链接，在仓库根目录运行 `node packages/cli/bin/mini-trellis.js --version`。
+
 ```bash
-npm install -g mini-trellis
+git clone --branch v0.5.0-local https://github.com/mosslynx/mini-trellis.git
+cd mini-trellis
+pnpm install --frozen-lockfile
+pnpm build
+cd packages/cli
+npm link
 mini-trellis --version
 ```
+
+确认输出为 `0.5.0-local` 后，切换到要使用 mini-trellis 的项目根目录。已有项目请先阅读[升级说明](upgrade_CN.md)。
 
 ## 初始化项目
 
@@ -30,7 +39,7 @@ mini-trellis doctor
 mini-trellis init -u your-name --claude --codex
 ```
 
-v0.4.1 支持 `--claude`、`--codex`、`--cursor`、`--opencode`、`--pi`、`--omp`、`--kiro`、`--dsh`、`--codebuddy`、`--zcode` 和 `--antigravity`。信任设置及平台差异见 [Agent 配置](agents_CN.md)。
+v0.5.0-local 支持 `--claude`、`--codex`、`--cursor`、`--opencode`、`--pi`、`--omp`、`--kiro`、`--dsh`、`--codebuddy`、`--zcode` 和 `--antigravity`。信任设置及平台差异见 [Agent 配置](agents_CN.md)。
 
 初始化创建 `.trellis/`、受管说明块和所选 Agent 的集成文件，保留已有项目知识。开发日志位于 `.trellis/workspace/<name>/`。初始化完成后，按项目惯例检查并提交文件变更。
 

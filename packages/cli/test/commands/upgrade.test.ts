@@ -27,7 +27,16 @@ function installedProject() {
 }
 
 describe("upgrade command", () => {
+  it("does not implicitly switch a local install to npm", async () => {
+    const runner = vi.fn();
+    await expect(upgrade({}, runner)).rejects.toThrow("rebuild from source");
+    expect(runner).not.toHaveBeenCalled();
+  });
   it("defaults stable versions to latest", () => {
+    expect(() => resolveUpgradeTag("0.4.4-local")).toThrow(
+      "rebuild from source",
+    );
+    expect(resolveUpgradeTag("0.4.4-local", "rc")).toBe("rc");
     expect(resolveUpgradeTag("0.5.12")).toBe("latest");
   });
 
@@ -142,7 +151,7 @@ describe("upgrade command", () => {
       if (command !== process.execPath || args[0] !== path.join(bin, "mini-trellis.js")) throw new Error("Unexpected upgrade test subprocess");
       return spawnSync(command, args, options);
     });
-    await upgrade({}, runner);
+    await upgrade({tag: "latest"}, runner);
     expect(fs.readFileSync(path.join(cwd, "refreshed.txt"), "utf8")).toBe(
       "new CLI",
     );
@@ -160,7 +169,7 @@ describe("upgrade command", () => {
       "<!-- TRELLIS:START -->\n# Trellis\n<!-- TRELLIS:END -->",
     );
     const runner = vi.fn(() => ({ status: 0, signal: null }));
-    await upgrade({}, runner);
+    await upgrade({tag: "latest"}, runner);
     expect(runner).toHaveBeenCalledTimes(1);
     expect(fs.readdirSync(path.join(cwd, ".trellis"))).toEqual([]);
   });
@@ -168,7 +177,7 @@ describe("upgrade command", () => {
   it("keeps dry-run read-only for installed projects", async () => {
     installedProject();
     const runner = vi.fn();
-    await upgrade({ dryRun: true }, runner);
+    await upgrade({ dryRun: true, tag: "latest" }, runner);
     expect(runner).not.toHaveBeenCalled();
   });
 
@@ -187,7 +196,7 @@ describe("upgrade command", () => {
           };
         return { status: 1, signal: null };
       });
-      await expect(upgrade({}, runner)).rejects.toThrow(
+      await expect(upgrade({tag: "latest"}, runner)).rejects.toThrow(
         step === "npm"
           ? /npm install failed/
           : /CLI upgraded, but project refresh did not complete/,

@@ -1,14 +1,14 @@
 {
   "name": "mini-trellis-core",
-  "version": "0.4.4-local",
+  "version": "0.5.0-local",
   "description": "mini-trellis core — mem primitives consumed by the CLI",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Tiger-zzZ/mini-trellis.git"
+    "url": "git+https://github.com/mosslynx/mini-trellis.git"
   },
-  "homepage": "https://github.com/Tiger-zzZ/mini-trellis#readme",
+  "homepage": "https://github.com/mosslynx/mini-trellis#readme",
   "bugs": {
-    "url": "https://github.com/Tiger-zzZ/mini-trellis/issues"
+    "url": "https://github.com/mosslynx/mini-trellis/issues"
   },
   "type": "module",
   "main": "./dist/index.js",
@@ -45,7 +45,7 @@
     "lint": "eslint src/ test/",
     "lint:fix": "eslint src/ test/ --fix",
     "typecheck": "tsc --noEmit",
-    "prepublishOnly": "pnpm test && pnpm run build && cp ../../LICENSE ../../COPYRIGHT ."
+    "prepublishOnly": "node ../cli/scripts/release-preflight.js npm-tag && pnpm test && pnpm run build && cp ../../LICENSE ../../COPYRIGHT ."
   },
   "keywords": [
     "mini-trellis",
