@@ -20,7 +20,11 @@ import {
   resolveSupersededBy,
 } from "../../src/mem/lineage.js";
 import { MEM_PLATFORMS } from "../../src/mem/platforms.js";
-import { readMemRefs, recallMem } from "../../src/mem/recall.js";
+import {
+  readMemRefs,
+  recallMem,
+  summarizeWarnings,
+} from "../../src/mem/recall.js";
 
 let root: string;
 
@@ -135,7 +139,7 @@ function claudeSessions(
 }
 
 describe("JSONL recall integrity", () => {
-  it("marks recall incomplete and preserves warnings when expanding its ref", () => {
+  it("reports history gaps without marking the scan incomplete and preserves warnings on read", () => {
     const filePath = path.join(root, "claude.jsonl");
     fs.writeFileSync(filePath, JSON.stringify({ type: "user", message: {
       role: "user", content: "Confirmed: callback retries allow 2 attempts.",
@@ -145,10 +149,33 @@ describe("JSONL recall integrity", () => {
     ]);
     const result = recallMem({ cwd: root, query: "callback retries" });
     expect(result.hits).toHaveLength(1);
-    expect(result.incomplete).toBe(true);
-    expect(result.warnings.map((w) => w.code)).toContain("session-history-incomplete");
+    expect(result.incomplete).toBe(false);
+    expect(result.warnings).toMatchObject([
+      { code: "session-history-incomplete", kind: "history-gap" },
+    ]);
     const expanded = readMemRefs({ cwd: root, refs: [result.hits[0].ref] });
     expect(expanded.warnings.map((w) => w.code)).toContain("session-history-incomplete");
+  });
+
+  it("discovers each history store once per read batch and refreshes it on the next call", () => {
+    claudeSessions(
+      ["first", "second"].map((id) => ({
+        id,
+        turns: [{ role: "user" as const, text: "parcel dispatch " + id }],
+      })),
+    );
+    const refs = recallMem({
+      cwd: root,
+      query: "parcel",
+      source: "history",
+    }).hits.map((h) => h.ref);
+    expect(refs).toHaveLength(2);
+    const list = vi.mocked(MEM_PLATFORMS.claude.list).mockClear();
+    expect(readMemRefs({ cwd: root, refs }).reads).toHaveLength(2);
+    expect(list).toHaveBeenCalledTimes(1);
+    list.mockReturnValue([]);
+    expect(readMemRefs({ cwd: root, refs }).reads).toHaveLength(0);
+    expect(list).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -838,33 +865,47 @@ describe("discoverDocs", () => {
     check();
   });
 
-  it("caps large knowledge collections and reports the scan as incomplete", () => {
-    for (let i = 0; i < 1001; i++) write(`.trellis/research/topic-${i}.md`, `# Topic ${i}\nneedle\n`);
-    const found = discoverDocs(root);
-    expect(found.docs).toHaveLength(1000);
-    expect(found.warnings.some(w => w.code === "doc-search-incomplete")).toBe(true);
-    const recalled = recallMem({ cwd: root, query: "needle" });
-    expect(recalled.incomplete).toBe(true);
-    expect(recalled.hits.length).toBeGreaterThan(0);
+  it("searches the whole project regardless of document count or depth", () => {
+    const deep = `.trellis/spec/${"nested/".repeat(12)}decision.md`;
+    write(deep, "# Kestrel507 front");
+    for (let i = 0; i < 1001; i++)
+      write(`.trellis/research/topic-${i}.md`, "# Noise");
+    write(".trellis/research/zz-unlisted.md", "Kestrel507 unlisted");
+    write("docs/current.md", "Kestrel507 tail");
+    const result = recallMem({ cwd: root, query: "Kestrel507" });
+    expect(result).toMatchObject({ incomplete: false, warnings: [] });
+    expect(result.hits.map((h) => h.path).sort()).toEqual([
+      ".trellis/research/zz-unlisted.md",
+      deep,
+      "docs/current.md",
+    ]);
+    expect(
+      readMemRefs({ cwd: root, refs: result.hits.map((h) => h.ref) }).reads,
+    ).toHaveLength(3);
   });
 
-  it("reports a depth-limited scan instead of claiming deep documents do not exist", () => {
-    write(`.trellis/spec/${"nested/".repeat(10)}decision.md`, "# Deep\nneedle\n");
-    const found = recallMem({ cwd: root, query: "needle" });
-    expect(found.incomplete).toBe(true);
-    expect(found.hits).toEqual([]);
-
-    const research = ".trellis/research/current.md";
-    const journal = ".trellis/workspace/dev/journal-1.md";
-    write(research, "# Research\nneedle\n");
-    write(journal, "# Journal\nneedle\n");
-    const partial = recallMem({ cwd: root, query: "needle" });
+  it("keeps a cancellation separate from a completed empty search", () => {
+    write(".trellis/spec/front.md", "Cedar front");
+    write("docs/tail.md", "Cedar tail");
+    const partial = recallMem({
+      cwd: root,
+      query: "Cedar",
+      cancelled: (rel) => rel === "docs",
+    });
     expect(partial.incomplete).toBe(true);
-    expect(partial.warnings.map((w) => w.code)).toContain("doc-search-incomplete");
-    expect(partial.hits.map((hit) => hit.path).sort()).toEqual([research, journal]);
+    expect(partial.hits.map((h) => h.path)).toEqual([".trellis/spec/front.md"]);
+    expect(partial.warnings).toEqual([
+      {
+        code: "doc-search-incomplete",
+        message: expect.stringMatching(/cancelled.*docs.*recall/),
+      },
+    ]);
+    const complete = recallMem({ cwd: root, query: "Cedar" });
+    expect(complete.incomplete).toBe(false);
+    expect(complete.hits.map((h) => h.path)).toContain("docs/tail.md");
   });
 
-  it("reports only deep current documents as skipped in a scoped docs scan", () => {
+  it("finds deep current documents in a scoped docs scan while excluding archived/legacy ones", () => {
     const scope = ".trellis/research/topic";
     const shallow = `${scope}/current.md`;
     const deep = `${scope}/${"nested/".repeat(8)}`;
@@ -880,10 +921,13 @@ describe("discoverDocs", () => {
     expect(complete.warnings).toEqual([]);
 
     write(`${deep}decision.md`, "# Deep current\nneedle\n");
-    const partial = recallMem(options);
-    expect(partial.hits.map((hit) => hit.path)).toEqual([shallow]);
-    expect(partial.incomplete).toBe(true);
-    expect(partial.warnings.map((w) => w.code)).toContain("doc-search-incomplete");
+    const withDeep = recallMem(options);
+    expect(withDeep.hits.map((hit) => hit.path).sort()).toEqual([
+      shallow,
+      `${deep}decision.md`,
+    ]);
+    expect(withDeep.incomplete).toBe(false);
+    expect(withDeep.warnings).toEqual([]);
   });
 
   it("does not mark scan incomplete when deep directories beyond depth cap contain only non-Markdown data files", () => {
@@ -1458,7 +1502,7 @@ describe("recallMem", () => {
     expect(JSON.stringify(hit)).not.toContain("NESTED_TARGET");
   });
 
-  it("stops a chain that exceeds the hop cap without naming an intermediate as current", () => {
+  it("follows long chains to the final rule without naming an intermediate as current", () => {
     let previous = ".trellis/research/end.md";
     write(previous, "# End\n\nFAR_RULE\n");
     for (let i = 8; i >= 0; i--) {
@@ -1471,10 +1515,9 @@ describe("recallMem", () => {
     }
     const hit = recallMem({ cwd: root, query: "HOP_0_BODY" }).hits[0];
     expect(hit?.status).toBe("superseded");
-    expect(hit?.supersededBy).toBeUndefined();
-    expect(hit?.successorExcerpt).toBeUndefined();
-    expect(hit?.lineageFault).toBe("bounded");
-    expect(JSON.stringify(hit)).not.toContain("FAR_RULE");
+    expect(hit?.supersededBy).toBe(".trellis/research/end.md");
+    expect(hit?.successorExcerpt).toContain("FAR_RULE");
+    expect(hit?.lineageFault).toBeUndefined();
   });
 
   it("does not stop on the intermediate note when that note points further", () => {
@@ -1685,7 +1728,7 @@ describe("review regressions: source boundaries and evidence", () => {
     ).toEqual(["README.md", "notes/real file.md"]);
   });
 
-  it("rechecks a known document and its one-hop link after unrelated files exhaust discovery", () => {
+  it("rechecks a known document and its one-hop link even when a legacy lookup is cancelled", () => {
     write(
       "docs/release.md",
       "# ReleaseLocator\n[receipt](../notes/receipt.md)\n",
@@ -1704,8 +1747,6 @@ describe("review regressions: source boundaries and evidence", () => {
     expect(readMemRefs({ cwd: root, refs: [oldRef] }).reads[0]?.path).toBe(
       "notes/receipt.md",
     );
-    for (let i = 0; i < 1001; i++)
-      write(`.trellis/research/filler-${i}.md`, "unrelated");
 
     const expanded = readMemRefs({ cwd: root, refs: [direct, linked] });
     expect(expanded.reads.map((r) => r.path)).toEqual([
@@ -1716,6 +1757,7 @@ describe("review regressions: source boundaries and evidence", () => {
     const partial = readMemRefs({
       cwd: root,
       refs: [oldRef, docRef("docs/gone.md")],
+      cancelled: (rel) => rel === "docs",
     });
     expect(partial.reads).toEqual([]);
     expect(partial.warnings.map((w) => w.code)).toEqual([
@@ -2036,13 +2078,18 @@ describe("review regressions: source boundaries and evidence", () => {
     }
   });
 
-  it("reports skipped large files as an incomplete scan, not an empty complete result", () => {
-    write("docs/large.md", "needle" + "x".repeat(1_000_001));
-    const result = recallMem({ cwd: root, query: "needle" });
-    expect(result.hits).toEqual([]);
-    expect(result.incomplete).toBe(true);
-    expect(result.truncated).toBe(false);
-    expect(result.warnings[0]?.code).toBe("doc-too-large");
+  it("matches past the old byte and query limits, preserving split UTF-8", () => {
+    const text = "a".repeat(16 * 65536 - 1) + "订单签名 Kestrel775";
+    write("docs/large.md", text);
+    const result = recallMem({
+      cwd: root,
+      query: "unused ".repeat(330) + "Kestrel775",
+    });
+    expect(result.incomplete).toBe(false);
+    expect(result.warnings).toEqual([]);
+    expect(result.hits[0]?.excerpt).toContain("订单签名 Kestrel775");
+    const read = readMemRefs({ cwd: root, refs: [result.hits[0].ref] });
+    expect(read.reads[0]?.text).toContain("订单签名 Kestrel775");
   });
 
   it("reports invalid refs rather than silently returning nothing", () => {
@@ -2135,5 +2182,191 @@ describe("review regressions: source boundaries and evidence", () => {
       });
       vi.resetModules();
     }
+  });
+});
+
+describe("progressive recall, continuation, successor, and warning summarization", () => {
+  const journal = ".trellis/workspace/dev/journal-2.md";
+  const rule = "docs/policy.md";
+  const query = "Cedar checkout retention";
+  const current =
+    "# Policy\n## Signed orders\nCedar checkout retention is 30 days.\n## Fees\nSeparate billing terms.";
+  const event = "更正。签名订单只保留 7 天，未签名订单不保留。";
+  const link = "[依据](../../../docs/policy.md#signed-orders)";
+
+  it("pairs an incoming linked note via relatedTo without inferring supersession", () => {
+    write(rule, current);
+    write(journal, `# 核对结果\n${event}${link}`);
+    const result = recallMem({ cwd: root, query });
+    expect(result.hits.map((h) => h.path)).toEqual([rule, journal]);
+    expect(result.hits[1]).toMatchObject({ strength: "weak", relatedTo: rule });
+    expect(result.hits[1].excerpt).toContain(event);
+    expect(result.hits.every((h) => !h.status && !h.supersededBy)).toBe(true);
+  });
+
+  it("pages through recall results with continuation and invalidates on drift", () => {
+    for (let i = 0; i < 4; i++) write(`docs/rule-${i}.md`, current);
+    write("docs/other.md", "Cedar alone");
+    const options = { cwd: root, query, limit: 2 };
+    const first = recallMem(options);
+    expect(first.totalHits).toBe(5);
+    expect(first.next).toBeTruthy();
+    const second = recallMem({ ...options, continuation: first.next });
+    const last = recallMem({ ...options, continuation: second.next });
+    expect(last.next).toBeUndefined();
+    expect(last.hits.map((h) => h.path)).toEqual(["docs/other.md"]);
+    const all = [...first.hits, ...second.hits, ...last.hits];
+    expect(new Set(all.map((h) => h.path)).size).toBe(5);
+
+    write("docs/rule-3.md", current.replace("30", "7"));
+    const stale = recallMem({ ...options, continuation: first.next });
+    expect(stale.hits).toEqual([]);
+    expect(stale.warnings[0]?.code).toBe("recall-page-invalid");
+  });
+
+  it("continues partial document reads, opens verified successors, and reports unreadFrom on tight batch budgets", () => {
+    write("docs/old.md", "superseded_by: docs/new.md\n# Old\nAmberParcel");
+    write(
+      "docs/new.md",
+      "# Current\n" +
+        "details ".repeat(160) +
+        "Permanent failures allow one attempt.",
+    );
+    const oldHit = recallMem({
+      cwd: root,
+      query: "AmberParcel",
+      maxChars: 740,
+    }).hits[0];
+    expect(oldHit.successorExcerptOmitted).toBe(true);
+    const successor = readMemRefs({
+      cwd: root,
+      refs: [oldHit.ref],
+      successor: true,
+      maxChars: 740,
+    }).reads[0];
+    expect(successor.path).toBe("docs/new.md");
+    expect(successor.next).toBeTruthy();
+    const continued = readMemRefs({
+      cwd: root,
+      refs: [successor.ref],
+      continuation: successor.next,
+    }).reads[0];
+    expect(continued.text).toContain("Permanent failures allow one attempt.");
+
+    for (let i = 0; i < 12; i++) write(`docs/batch-${i}.md`, `Cedar batch ${i}`);
+    const refs = recallMem({
+      cwd: root,
+      query: "Cedar batch",
+      limit: 12,
+      maxChars: 12000,
+    }).hits.map((h) => h.ref);
+    const tight = readMemRefs({ cwd: root, refs, maxChars: 900 });
+    expect(tight.unreadFrom).toBe(tight.reads.length);
+    expect(tight.truncated).toBe(true);
+  });
+
+  it("summarizes repeated warnings by code and kind while preserving single warnings", () => {
+    const out = summarizeWarnings([
+      { code: "session-history-unreadable", message: "cannot read a" },
+      { code: "session-history-unreadable", message: "cannot read b" },
+      {
+        code: "session-history-unreadable",
+        kind: "history-gap",
+        message: "gap a",
+      },
+      {
+        code: "session-history-unreadable",
+        kind: "history-gap",
+        message: "gap b",
+      },
+      { code: "doc-unreadable", message: "single doc warning" },
+    ]);
+    expect(out).toEqual([
+      {
+        code: "session-history-unreadable",
+        message: "2 unreadable session history files. See stderr for details.",
+      },
+      {
+        code: "session-history-unreadable",
+        kind: "history-gap",
+        message: "2 gaps in session history. See stderr for details.",
+      },
+      { code: "doc-unreadable", message: "single doc warning" },
+    ]);
+  });
+
+  it.each([
+    ["archived", "docs/archive/old-target.md", "# Archived target\nSECRET_ARCHIVED"],
+    [
+      "deprecated",
+      "docs/deprecated-target.md",
+      "---\nstatus: deprecated\n---\n# Deprecated target\nSECRET_DEPRECATED",
+    ],
+    [
+      "deprecated flag",
+      "docs/deprecated-flag.md",
+      "---\ndeprecated: true\n---\n# Flagged target\nSECRET_FLAG",
+    ],
+    [
+      "deprecated before active",
+      "docs/deprecated-before-active.md",
+      "---\ndeprecated: true\nstatus: active\n---\n# Flagged order A\nSECRET_ORDER_A",
+    ],
+    [
+      "active before deprecated",
+      "docs/active-before-deprecated.md",
+      "---\nstatus: active\ndeprecated: true\n---\n# Flagged order B\nSECRET_ORDER_B",
+    ],
+    [
+      "superseded heading",
+      "docs/superseded-heading.md",
+      "# Superseded\n\nSECRET_HEADING",
+    ],
+  ] as const)(
+    "rejects a terminal %s successor in both recall and read --successor",
+    (_label, target, body) => {
+      write(target, body);
+      write(
+        "docs/old-rule.md",
+        `---\nsuperseded_by: ${target}\n---\n# Old rule\nZephyr919 policy`,
+      );
+      const result = recallMem({ cwd: root, query: "Zephyr919" });
+      const hit = result.hits[0];
+      expect(hit).toMatchObject({
+        path: "docs/old-rule.md",
+        status: "superseded",
+        lineageFault: "missing-target",
+      });
+      expect(hit.supersededBy).toBeUndefined();
+      expect(hit.successorExcerpt).toBeUndefined();
+      expect(hit.successorExcerptOmitted).toBeUndefined();
+
+      const succ = readMemRefs({ cwd: root, refs: [hit.ref], successor: true });
+      expect(succ.reads).toEqual([]);
+      expect(succ.warnings[0]?.code).toBe("ref-no-successor");
+    },
+  );
+
+  it("accepts a successor whose opening body declares deprecated: false", () => {
+    write(
+      "docs/current-rule.md",
+      "# Current rule\n\ndeprecated: false\nCURRENT_ACTIVE_POLICY\n",
+    );
+    write(
+      "docs/old-rule.md",
+      "---\nsuperseded_by: docs/current-rule.md\n---\n# Old rule\nZephyr920 policy",
+    );
+    const result = recallMem({ cwd: root, query: "Zephyr920" });
+    const hit = result.hits[0];
+    expect(hit).toMatchObject({
+      path: "docs/old-rule.md",
+      status: "superseded",
+      supersededBy: "docs/current-rule.md",
+    });
+    expect(hit.lineageFault).toBeUndefined();
+
+    const succ = readMemRefs({ cwd: root, refs: [hit.ref], successor: true });
+    expect(succ.reads[0]?.path).toBe("docs/current-rule.md");
+    expect(succ.reads[0]?.text).toContain("CURRENT_ACTIVE_POLICY");
   });
 });

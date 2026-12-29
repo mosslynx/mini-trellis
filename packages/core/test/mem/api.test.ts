@@ -402,6 +402,23 @@ describe("listMemSessions", () => {
     });
     expect(rows.find((s) => s.id === sessionId)).toBeDefined();
   });
+
+  it("applies the display limit after collecting sessions for search and lookup", async () => {
+    const { listAll } = await import("../../src/mem/sessions.js");
+    writeJsonl(nodePath.join(projectDir, "older.jsonl"), [
+      claudeUser(projectCwd, "Review the memory profile"),
+    ]);
+    const filter = { platform: "claude", cwd: projectCwd, limit: 1 } as const;
+    const all = listAll(filter);
+    expect(all).toHaveLength(2);
+    expect(listMemSessions({ filter })).toEqual(all.slice(0, 1));
+    const result = searchMemSessions({ keyword: "memory", filter });
+    expect(result.totalMatches).toBe(2);
+    expect(result.matches).toHaveLength(1);
+    expect(
+      extractMemDialogue({ sessionId: all[1].id, filter }).turns.length,
+    ).toBeGreaterThan(0);
+  });
 });
 
 describe("searchMemSessions", () => {
@@ -438,6 +455,45 @@ describe("searchMemSessions", () => {
     });
     expect(result.matches).toEqual([]);
     expect(result.totalMatches).toBe(0);
+  });
+
+  it("matches substring, full-width, and multi-term grep consistently across search, context, and extract", () => {
+    const id = "substring-consistency";
+    writeJsonl(nodePath.join(projectDir, `${id}.jsonl`), [
+      claudeUser(
+        projectCwd,
+        `${"padding ".repeat(600)}Track TASK-4419 fact before release`,
+      ),
+    ]);
+    const filter = { platform: "claude" as const, cwd: projectCwd };
+    for (const q of ["4419", "４４１９", "4419 fact"]) {
+      expect(
+        searchMemSessions({ keyword: q, filter }).matches.map(
+          (m) => m.session.id,
+        ),
+      ).toEqual([id]);
+      const ctx = readMemContext({
+        sessionId: id,
+        filter,
+        grep: q,
+        maxChars: 200,
+      });
+      expect(ctx.totalHitTurns).toBe(1);
+      expect(ctx.turns[0]?.text).toContain("TASK-4419");
+      expect(
+        extractMemDialogue({ sessionId: id, filter, grep: q }).turns,
+      ).toHaveLength(1);
+    }
+    expect(searchMemSessions({ keyword: "4419 absent", filter }).matches).toEqual(
+      [],
+    );
+    expect(
+      readMemContext({ sessionId: id, filter, grep: "4419 absent" })
+        .totalHitTurns,
+    ).toBe(0);
+    expect(
+      extractMemDialogue({ sessionId: id, filter, grep: "4419 absent" }).turns,
+    ).toEqual([]);
   });
 });
 
@@ -849,6 +905,43 @@ describe("extractMemDialogue", () => {
       result.turns.every((t) => t.text.toLowerCase().includes("cache")),
     ).toBe(true);
     expect(result.turns.length).toBeGreaterThan(0);
+  });
+
+  it("excludes compaction summary markers consistently across search, context, and extract grep, and slices NFKC excerpts accurately", () => {
+    writeJsonl(sessionFile, [
+      claudeUser(
+        projectCwd,
+        `${"\uFB03".repeat(210)} 4419 fact\n\nunrelated paragraph`,
+      ),
+      claudeBoundary(projectCwd, "COMPACT_ONLY_NEEDLE summary text"),
+    ]);
+    const filter = { cwd: projectCwd, platform: "claude" as const };
+
+    const searched = searchMemSessions({ keyword: "4419 fact", filter });
+    expect(searched.matches[0]?.hit.excerpts[0]?.snippet).toContain(
+      "4419 fact",
+    );
+    expect(searched.matches[0]?.hit.excerpts[0]?.snippet).not.toContain(
+      "unrelated paragraph",
+    );
+
+    expect(
+      searchMemSessions({ keyword: "COMPACT_ONLY_NEEDLE", filter }).totalMatches,
+    ).toBe(0);
+    expect(
+      readMemContext({ sessionId, filter, grep: "COMPACT_ONLY_NEEDLE" })
+        .totalHitTurns,
+    ).toBe(0);
+    expect(
+      extractMemDialogue({ sessionId, filter, grep: "COMPACT_ONLY_NEEDLE" })
+        .turns,
+    ).toEqual([]);
+    // Without grep, extract still retains the compaction boundary marker.
+    expect(
+      extractMemDialogue({ sessionId, filter }).turns.some(
+        (t) => t.kind === "marker",
+      ),
+    ).toBe(true);
   });
 
   it("warns and returns full dialogue when no brainstorm boundary exists", () => {

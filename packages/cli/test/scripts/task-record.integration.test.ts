@@ -250,6 +250,13 @@ describe.skipIf(spawnSync("python3", ["--version"]).status !== 0)(
         ".git/plan.md",
         "nested/plan.md",
         "directory.md",
+        "Nul.md",
+        "aux/plan.md",
+        "conin$.md",
+        "LPT²/plan.md",
+        "COM1 .md",
+        "name./plan.md",
+        "bad?/plan.md",
       ]) {
         expect(run("select", source)).toMatchObject({
           status: "invalid_source",

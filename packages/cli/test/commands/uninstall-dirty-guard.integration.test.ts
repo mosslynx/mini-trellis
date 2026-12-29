@@ -24,6 +24,7 @@ vi.mock("inquirer", () => ({
   default: { prompt: vi.fn() },
 }));
 
+import { hashContent } from "../../src/utils/managed-manifest.js";
 import { init } from "../../src/commands/init.js";
 import {
   uninstall,
@@ -203,6 +204,21 @@ describe.skipIf(!canRun)("uninstall uncommitted-data guard", () => {
     expect(fs.existsSync(path.join(tmpDir, ".trellis"))).toBe(true);
   });
 
+  it("defaults to cancelling interactive removal and keeps ignored plans", async () => {
+    const plan = path.join(tmpDir, ".trellis", "work", "only-copy.md");
+    fs.mkdirSync(path.dirname(plan), { recursive: true });
+    fs.writeFileSync(plan, "# Original plan\n");
+    fs.appendFileSync(path.join(tmpDir, ".gitignore"), "\n.trellis/work/\n");
+    vi.mocked(inquirer.prompt).mockResolvedValue({ proceed: false });
+
+    await uninstall();
+
+    expect(inquirer.prompt).toHaveBeenLastCalledWith([
+      expect.objectContaining({ name: "proceed", default: false }),
+    ]);
+    expect(fs.readFileSync(plan, "utf8")).toBe("# Original plan\n");
+  });
+
   it("TRELLIS_ALLOW_DIRTY_UNINSTALL=1 overrides the guard", async () => {
     const specFile = path.join(tmpDir, ".trellis", "spec", "my-rules.md");
     fs.mkdirSync(path.dirname(specFile), { recursive: true });
@@ -222,5 +238,116 @@ describe.skipIf(!canRun)("uninstall uncommitted-data guard", () => {
     await uninstall({ yes: true });
 
     expect(fs.existsSync(path.join(tmpDir, ".trellis"))).toBe(false);
+  });
+
+  it("P0-1: protects unknown user files under .trellis/scripts/ including __pycache__/notes.md and manifest-injected paths", async () => {
+    git(tmpDir, "add", "-A");
+    git(tmpDir, "commit", "-q", "-m", "trellis");
+
+    const notesPath = path.join(tmpDir, ".trellis", "scripts", "notes.md");
+    const pycacheNotesPath = path.join(
+      tmpDir,
+      ".trellis",
+      "scripts",
+      "__pycache__",
+      "notes.md",
+    );
+    fs.writeFileSync(notesPath, "# Custom user notes inside scripts/\n");
+    fs.mkdirSync(path.dirname(pycacheNotesPath), { recursive: true });
+    fs.writeFileSync(pycacheNotesPath, "# Custom user notes inside __pycache__/\n");
+
+    // Injecting an unknown script path into manifest.files must NOT bypass the dirty guard.
+    const manifestPath = path.join(
+      tmpDir,
+      ".trellis",
+      ".mini-trellis-manifest.json",
+    );
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as {
+      version: number;
+      files: Record<string, string>;
+    };
+    manifest.files[".trellis/scripts/notes.md"] = hashContent(
+      "# Custom user notes inside scripts/\n",
+    );
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+
+    const dirty = collectUncommittedTrellisData(tmpDir, manifest);
+    expect(dirty).toContain(".trellis/scripts/notes.md");
+    expect(dirty).toContain(".trellis/scripts/__pycache__/notes.md");
+
+    const exitSpy = vi
+      .spyOn(process, "exit")
+      .mockImplementation(((code?: number) => {
+        throw new Error(`process.exit(${code ?? 0})`);
+      }) as never);
+
+    await expect(uninstall({ yes: true })).rejects.toThrow("process.exit(1)");
+    expect(exitSpy).toHaveBeenCalledWith(1);
+    expect(fs.readFileSync(notesPath, "utf8")).toBe(
+      "# Custom user notes inside scripts/\n",
+    );
+    expect(fs.readFileSync(pycacheNotesPath, "utf8")).toBe(
+      "# Custom user notes inside __pycache__/\n",
+    );
+  });
+
+  it("P0-2: classic uninstall refuses to follow external .agents symlink for Pi skills", async () => {
+    const project = fs.realpathSync(
+      fs.mkdtempSync(path.join(os.tmpdir(), "trellis-pi-link-")),
+    );
+    const outside = fs.realpathSync(
+      fs.mkdtempSync(path.join(os.tmpdir(), "trellis-outside-")),
+    );
+    try {
+      const outsideSkill = path.join(
+        outside,
+        "skills",
+        "mini-trellis-remember",
+        "SKILL.md",
+      );
+      fs.mkdirSync(path.dirname(outsideSkill), { recursive: true });
+      fs.writeFileSync(outsideSkill, "# Outside skill — must survive\n");
+
+      fs.mkdirSync(path.join(project, ".trellis"), { recursive: true });
+      fs.writeFileSync(
+        path.join(project, ".trellis", ".mini-trellis-manifest.json"),
+        JSON.stringify({ version: 1, files: {} }),
+      );
+      fs.mkdirSync(path.join(project, ".pi"), { recursive: true });
+      fs.writeFileSync(
+        path.join(project, ".pi", "settings.json"),
+        JSON.stringify({ extensions: ["./extensions/mini-trellis/index.ts"] }),
+      );
+      fs.symlinkSync(
+        outside,
+        path.join(project, ".agents"),
+        process.platform === "win32" ? "junction" : "dir",
+      );
+
+      vi.mocked(process.cwd).mockReturnValue(project);
+      await expect(uninstall({ yes: true })).rejects.toThrow(
+        /escapes project root/i,
+      );
+      expect(fs.readFileSync(outsideSkill, "utf8")).toBe(
+        "# Outside skill — must survive\n",
+      );
+    } finally {
+      fs.rmSync(project, { recursive: true, force: true });
+      fs.rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("P1-1: classic Claude uninstall preserves unowned empty .agents/skills and .agents", async () => {
+    git(tmpDir, "add", "-A");
+    git(tmpDir, "commit", "-q", "-m", "trellis");
+
+    const unownedSkills = path.join(tmpDir, ".agents", "skills");
+    fs.mkdirSync(unownedSkills, { recursive: true });
+
+    await uninstall({ yes: true });
+
+    expect(fs.existsSync(path.join(tmpDir, ".trellis"))).toBe(false);
+    expect(fs.existsSync(unownedSkills)).toBe(true);
+    expect(fs.existsSync(path.join(tmpDir, ".agents"))).toBe(true);
   });
 });

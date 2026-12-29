@@ -1,9 +1,16 @@
 import {
   checkKnowledge,
-  resolveProjectRoot,
+  type KnowledgeIssue,
   type KnowledgeReport,
 } from "mini-trellis-core/mem";
 import { getConfiguredPlatforms } from "../configurators/index.js";
+import { readGitHead } from "../configurators/t3-discussion.js";
+import { MANIFEST_PATH } from "../utils/managed-manifest.js";
+import { ManagedAssetConflict } from "../utils/managed-path-safety.js";
+import {
+  resolveProjectInstallation,
+  resolveSafeProjectRoot,
+} from "../utils/managed-paths.js";
 import { readHookStatus } from "./doctor.js";
 import { reviewSteps, selectedState, taskInventory } from "./task.js";
 import { sessionHost } from "./task-plans.js";
@@ -42,7 +49,7 @@ export interface ProjectStatus {
 
 /** A local, read-only summary. No session scans, commits or inferred selections. */
 export function projectStatus(cwd: string, now = Date.now()): ProjectStatus {
-  const { root } = resolveProjectRoot(cwd);
+  const root = resolveSafeProjectRoot(cwd);
   const warnings: string[] = [];
   let selected: ReturnType<typeof selectedState> = null;
   try {
@@ -119,8 +126,104 @@ export function projectStatus(cwd: string, now = Date.now()): ProjectStatus {
   };
 }
 
-export function runStatus(json: boolean): void {
-  const report = projectStatus(process.cwd());
+export interface T3DiscussionStatus {
+  profile: "t3-discussion";
+  gitHead: { ready: boolean; sha?: string };
+  docs: {
+    active: number;
+    archived: number;
+    specs: number;
+    reports: number;
+  };
+  hygiene: {
+    findings: number;
+    brokenLinks: number;
+    oversizedDocs: number;
+    deprecatedSpecs: number;
+    issues: KnowledgeIssue[];
+  };
+  incomplete: boolean;
+  warnings: string[];
+}
+
+export function t3DiscussionStatus(cwd: string): T3DiscussionStatus {
+  const root = resolveSafeProjectRoot(cwd);
+  const sha = readGitHead(root);
+  let active = 0;
+  let archived = 0;
+  let specs = 0;
+  let reports = 0;
+  const knowledge = checkKnowledge(root, undefined, {
+    hygiene: true,
+    onDoc: (doc) => {
+      if (doc.archived) {
+        archived++;
+        return;
+      }
+      active++;
+      if (/^(?:docs|doc)\/specs\//i.test(doc.relPath)) specs++;
+      if (/^(?:docs|doc)\/reports\//i.test(doc.relPath)) reports++;
+    },
+  });
+  const warnings = [...new Set(knowledge.warnings.map((w) => w.message))];
+  return {
+    profile: "t3-discussion",
+    gitHead: sha ? { ready: true, sha } : { ready: false },
+    docs: {
+      active,
+      archived,
+      specs,
+      reports,
+    },
+    hygiene: {
+      findings: knowledge.issues.length,
+      brokenLinks: knowledge.issues.filter((i) => i.kind === "broken-link")
+        .length,
+      oversizedDocs: knowledge.issues.filter((i) => i.kind === "oversized-doc")
+        .length,
+      deprecatedSpecs: knowledge.issues.filter(
+        (i) => i.kind === "deprecated-spec",
+      ).length,
+      issues: knowledge.issues,
+    },
+    incomplete: warnings.length > 0 || knowledge.incomplete,
+    warnings,
+  };
+}
+
+export function runStatus(json: boolean, cwd = process.cwd()): void {
+  const installation = resolveProjectInstallation(cwd);
+  if (installation.kind === "corrupt") {
+    throw new ManagedAssetConflict(MANIFEST_PATH, installation.detail);
+  }
+  if (installation.kind === "t3-discussion") {
+    const report = t3DiscussionStatus(installation.root);
+    if (json) {
+      console.log(JSON.stringify(report, null, 2));
+      return;
+    }
+    console.log("Profile: t3-discussion");
+    console.log(
+      report.gitHead.ready && report.gitHead.sha
+        ? `Git HEAD: ready (${report.gitHead.sha.slice(0, 7)})`
+        : "Git HEAD: missing (run mini-trellis init --t3-discussion)",
+    );
+    console.log(
+      `Docs: ${report.docs.active} active (${report.docs.specs} specs, ${report.docs.reports} reports), ${report.docs.archived} archived.`,
+    );
+    console.log(
+      `Hygiene: ${report.hygiene.findings} finding(s) (${report.hygiene.brokenLinks} broken links, ${report.hygiene.oversizedDocs} oversized, ${report.hygiene.deprecatedSpecs} deprecated specs).`,
+    );
+    if (report.hygiene.findings > 0) {
+      console.log("Run mini-trellis mem check for details.");
+    }
+    if (report.incomplete) {
+      console.log("Partial report. " + report.warnings.join("\n"));
+    }
+    return;
+  }
+
+  const report = projectStatus(cwd);
   if (json) {
     console.log(JSON.stringify(report, null, 2));
     return;

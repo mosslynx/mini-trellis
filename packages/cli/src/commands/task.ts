@@ -10,6 +10,26 @@ import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { writeFileAtomic } from "../utils/atomic-write.js";
+import { MANIFEST_PATH } from "../utils/managed-manifest.js";
+import { ManagedAssetConflict } from "../utils/managed-path-safety.js";
+import {
+  resolveProjectInstallation,
+  type ProjectInstallation,
+} from "../utils/managed-paths.js";
+
+function assertTasksAllowed(
+  cwd: string,
+  installation: ProjectInstallation = resolveProjectInstallation(cwd),
+): void {
+  if (installation.kind === "corrupt") {
+    throw new ManagedAssetConflict(MANIFEST_PATH, installation.detail);
+  }
+  if (installation.kind === "t3-discussion") {
+    throw new Error(
+      "mini-trellis task is not used in the t3-discussion profile (no .trellis/tasks/ state machine).",
+    );
+  }
+}
 
 export type TaskStatus = "active" | "paused" | "completed";
 export type StepStatus =
@@ -78,6 +98,7 @@ export function taskSnapshot(
   id: string,
   cwd = process.cwd(),
 ): { revision: string; markdown: string } {
+  assertTasksAllowed(cwd);
   const { task, data } = records.readTask(cwd, id);
   return {
     revision: createHash("sha256").update(data).digest("hex"),
@@ -85,6 +106,7 @@ export function taskSnapshot(
   };
 }
 export function taskRevision(id: string, cwd = process.cwd()): string {
+  assertTasksAllowed(cwd);
   return createHash("sha256")
     .update(records.readTask(cwd, id).data)
     .digest("hex");
@@ -219,6 +241,16 @@ export function findTasks(
   query = "",
   visit?: (task: TaskRecord) => void,
 ): TaskSearch {
+  assertTasksAllowed(cwd);
+  return findTasksPage(cwd, offset, query, visit);
+}
+
+function findTasksPage(
+  cwd: string,
+  offset = 0,
+  query = "",
+  visit?: (task: TaskRecord) => void,
+): TaskSearch {
   if (!Number.isSafeInteger(offset) || offset < 0)
     throw new Error("Expected a non-negative offset.");
   const scope = ".trellis/tasks";
@@ -310,18 +342,20 @@ function stepAt(task: TaskRecord, number: number): TaskStep {
 export function taskInventory(
   cwd: string,
   visit?: (task: TaskRecord) => void,
+  installation?: ProjectInstallation,
 ): {
   managed: number;
   plans: number;
   issues: string[];
   legacy?: string;
 } {
+  assertTasksAllowed(cwd, installation);
   let offset: number | undefined = 0;
   let managed = 0;
   let plans = 0;
   const issues: string[] = [];
   do {
-    const page = findTasks(cwd, offset, "", visit);
+    const page = findTasksPage(cwd, offset, "", visit);
     managed += page.managed.candidates.length;
     plans += page.plans.candidates.length;
     for (const item of [...page.managed.issues, ...page.plans.issues])
@@ -362,6 +396,7 @@ export function createTask(
   options: CreateTaskOptions,
   cwd = process.cwd(),
 ): TaskRecord {
+  assertTasksAllowed(cwd);
   if (!options.steps.length || options.checks.length !== options.steps.length)
     throw new Error("Provide exactly one --check for each --step.");
   if (options.implement && options.inspectOnly)
@@ -500,6 +535,7 @@ export function runTaskAction(
   cwd = process.cwd(),
   expected?: string,
 ): string {
+  assertTasksAllowed(cwd);
   if (action.action === "list") {
     const root = records.safePath(cwd, ".trellis/tasks");
     if (!fs.existsSync(root)) return "No tasks.";
@@ -618,6 +654,7 @@ export function selectedState(cwd: string): {
 } | null {
   const host = sessionHost(cwd);
   if (!host || !fs.existsSync(records.safePath(cwd, ".trellis"))) return null;
+  if (resolveProjectInstallation(cwd).kind === "t3-discussion") return null;
   const sel = planCommand(cwd, "selected");
   let source = sel.source;
   const explicit = process.env.MINI_TRELLIS_TASK_FILE;
@@ -728,6 +765,7 @@ export function adoptTask(
   cwd = process.cwd(),
   expected?: string,
 ): string {
+  assertTasksAllowed(cwd);
   if (!expected)
     throw new Error(
       "Missing base revision. Prepare a new proposal using task revision <id>.",

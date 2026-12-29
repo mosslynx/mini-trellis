@@ -6,8 +6,11 @@ import { writeFileAtomic } from "./atomic-write.js";
 const MANIFEST_PATH = ".trellis/.mini-trellis-manifest.json";
 const MANIFEST_VERSION = 1;
 
+export type MiniTrellisProfile = "t3-discussion";
+
 export interface MiniTrellisManifest {
   version: number;
+  profile?: MiniTrellisProfile;
   antigravityCommandHash?: string;
   taskFormats?: string[];
   files: Record<string, string>;
@@ -25,18 +28,50 @@ export function hashFile(filePath: string): string | null {
   }
 }
 
-export function readManifest(cwd: string): MiniTrellisManifest {
+export type ManifestReadResult =
+  | { status: "missing" }
+  | { status: "ok"; manifest: MiniTrellisManifest }
+  | { status: "corrupt"; detail: string };
+
+export function inspectManifest(cwd: string): ManifestReadResult {
+  const filePath = path.join(cwd, MANIFEST_PATH);
+  if (!fs.existsSync(filePath)) return { status: "missing" };
   try {
     const parsed = JSON.parse(
-      fs.readFileSync(path.join(cwd, MANIFEST_PATH), "utf8"),
+      fs.readFileSync(filePath, "utf8"),
     ) as Partial<MiniTrellisManifest>;
     if (
-      parsed.version === MANIFEST_VERSION &&
-      parsed.files &&
-      typeof parsed.files === "object"
+      parsed.version !== MANIFEST_VERSION ||
+      !parsed.files ||
+      typeof parsed.files !== "object" ||
+      Array.isArray(parsed.files)
     ) {
       return {
+        status: "corrupt",
+        detail: `${MANIFEST_PATH} has an invalid schema or unsupported version`,
+      };
+    }
+    if (parsed.profile !== undefined && parsed.profile !== "t3-discussion") {
+      return {
+        status: "corrupt",
+        detail: `${MANIFEST_PATH} has an unknown profile "${String(parsed.profile)}"`,
+      };
+    }
+    for (const [key, value] of Object.entries(parsed.files)) {
+      if (typeof value !== "string" || value.length === 0) {
+        return {
+          status: "corrupt",
+          detail: `${MANIFEST_PATH} has an invalid file hash for "${key}"`,
+        };
+      }
+    }
+    return {
+      status: "ok",
+      manifest: {
         version: MANIFEST_VERSION,
+        ...(parsed.profile === "t3-discussion"
+          ? { profile: parsed.profile }
+          : {}),
         files: { ...parsed.files },
         ...(Array.isArray(parsed.taskFormats)
           ? {
@@ -48,12 +83,28 @@ export function readManifest(cwd: string): MiniTrellisManifest {
         ...(typeof parsed.antigravityCommandHash === "string"
           ? { antigravityCommandHash: parsed.antigravityCommandHash }
           : {}),
-      };
-    }
-  } catch {
-    // Missing or malformed manifests are treated as an empty ownership set.
+      },
+    };
+  } catch (error) {
+    return {
+      status: "corrupt",
+      detail: `${MANIFEST_PATH} is unreadable or invalid JSON: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    };
   }
-  return { version: MANIFEST_VERSION, files: {} };
+}
+
+export function readManifest(cwd: string): MiniTrellisManifest {
+  const result = inspectManifest(cwd);
+  return result.status === "ok"
+    ? result.manifest
+    : { version: MANIFEST_VERSION, files: {} };
+}
+
+export function isT3DiscussionProfile(cwd: string): boolean {
+  const result = inspectManifest(cwd);
+  return result.status === "ok" && result.manifest.profile === "t3-discussion";
 }
 
 export function writeManifest(
@@ -69,8 +120,11 @@ export function updateManifestForTemplates(
   cwd: string,
   templates: Map<string, string>,
   removedPaths: readonly string[] = [],
+  existingManifest?: MiniTrellisManifest,
 ): MiniTrellisManifest {
-  const manifest = readManifest(cwd);
+  const manifest: MiniTrellisManifest = existingManifest
+    ? { ...existingManifest, files: { ...existingManifest.files } }
+    : readManifest(cwd);
   for (const relative of removedPaths) {
     // eslint-disable-next-line @typescript-eslint/no-dynamic-delete
     delete manifest.files[relative];

@@ -112,6 +112,40 @@ export function sessionWorkspaces(session: SessionWorkspace): string[] {
   return [...new Set([...(session.cwd ? [session.cwd] : []), ...session.cwds])];
 }
 
+/** Resolve the shared `.git` common directory for a checkout or worktree
+ * using pure filesystem inspection (no subprocesses). */
+function gitCommonDir(dir: string): string | undefined {
+  let cur = real(dir);
+  for (;;) {
+    const dotGit = path.join(cur, ".git");
+    const stat = fs.statSync(dotGit, { throwIfNoEntry: false });
+    if (stat?.isDirectory()) {
+      return fs.existsSync(path.join(dotGit, "HEAD"))
+        ? real(dotGit)
+        : undefined;
+    }
+    if (stat?.isFile()) {
+      try {
+        const text = fs.readFileSync(dotGit, "utf8");
+        const match = /^gitdir:\s*(.+)$/m.exec(text);
+        if (!match?.[1]) return undefined;
+        const gitDir = path.resolve(cur, match[1].trim());
+        const commonFile = path.join(gitDir, "commondir");
+        if (fs.existsSync(commonFile)) {
+          const common = fs.readFileSync(commonFile, "utf8").trim();
+          if (common) return real(path.resolve(gitDir, common));
+        }
+        return real(gitDir);
+      } catch {
+        return undefined;
+      }
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) return undefined;
+    cur = parent;
+  }
+}
+
 export function sessionInProject(
   session: SessionWorkspace,
   target: string | undefined,
@@ -120,4 +154,23 @@ export function sessionInProject(
     !target ||
     sessionWorkspaces(session).some((cwd) => sameProject(cwd, target))
   );
+}
+
+/** True iff two sessions belong to the same checkout or Git worktree family. */
+export function sameProjectFamily(
+  a: SessionWorkspace,
+  b: SessionWorkspace,
+): boolean {
+  const wsA = sessionWorkspaces(a);
+  const wsB = sessionWorkspaces(b);
+  if (wsA.length === 0 && wsB.length === 0) return true;
+  if (wsA.length === 0 || wsB.length === 0) return false;
+  for (const dirA of wsA) {
+    for (const dirB of wsB) {
+      if (sameProject(dirA, dirB) || sameProject(dirB, dirA)) return true;
+      const commonA = gitCommonDir(dirA);
+      if (commonA && commonA === gitCommonDir(dirB)) return true;
+    }
+  }
+  return false;
 }

@@ -21,7 +21,7 @@ Use `docs` for current project knowledge and `read` for missing context. Full co
 
 | Flag | Subcommands | Meaning |
 | ---- | ----------- | ------- |
-| `--platform claude\|codex\|opencode\|pi\|antigravity\|all` | recall / list / search / context / extract / projects | Default `all`; filters conversation sources. |
+| `--platform claude\|codex\|opencode\|pi\|omp\|antigravity\|all` | recall / list / search / context / extract / projects | Default `all`; filters conversation sources. |
 | `--since YYYY-MM-DD` | list / search / context / extract / projects | Inclusive lower date bound. |
 | `--until YYYY-MM-DD` | list / search / context / extract / projects | Inclusive upper date bound. |
 | `--global` | list / search / context / extract | Include all projects' conversations, only for explicit cross-project requests. Not supported by `recall`. |
@@ -31,7 +31,9 @@ Use `docs` for current project knowledge and `read` for missing context. Full co
 | `--turns N` | context | Hit turns to return. Default `3`. |
 | `--around N` | context | Surrounding turns per hit. Default `1`. |
 | `--max-chars N` | recall / read / context | Character budget. Defaults: recall stdout `3000`, read stdout `4000`, context text `6000`. |
-| `--include-children` | search / context | Merge OpenCode or Antigravity sub-agent sessions into parent. |
+| `--continue <next>` | recall / read | Same query and scope for more hits, or one document ref for unread passages. Use the top-level `next` for recall and `reads[i].next` with its ref for read. |
+| `--successor` | read | Follow a verified replacement. Continue with the returned new ref. |
+| `--include-children` | search / context | Merge OpenCode, OMP, or Antigravity sub-agent sessions into parent. |
 | `--json` | all | Machine-readable JSON. |
 
 ```bash

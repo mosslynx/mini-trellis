@@ -1,9 +1,35 @@
 import fs from "node:fs";
 import path from "node:path";
+import { FILE_NAMES } from "../constants/paths.js";
 import { writeFileAtomic } from "./atomic-write.js";
+import { ManagedAssetConflict } from "./managed-path-safety.js";
 
 function hasOwn(value: object, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(value, key);
+}
+
+/** Only a unique, ordered pair proves which text belongs to the managed block. */
+export function managedBlockRange(
+  content: string,
+  startMarker: string,
+  endMarker: string,
+  source: string = FILE_NAMES.AGENTS,
+): { start: number; end: number } | null {
+  const start = content.indexOf(startMarker);
+  const end = content.indexOf(endMarker);
+  if (start === -1 && end === -1) return null;
+  if (
+    start === -1 ||
+    end < start + startMarker.length ||
+    start !== content.lastIndexOf(startMarker) ||
+    end !== content.lastIndexOf(endMarker)
+  ) {
+    throw new ManagedAssetConflict(
+      source,
+      `Invalid managed block markers. Back up the file and restore exactly one ${startMarker} followed by one ${endMarker} around the managed instructions only.`,
+    );
+  }
+  return { start, end: end + endMarker.length };
 }
 
 /**
@@ -16,32 +42,30 @@ export function mergeManagedBlock(
   startMarker: string,
   endMarker: string,
 ): string {
-  const managedStart = managed.indexOf(startMarker);
-  const managedEnd = managed.indexOf(endMarker, managedStart);
-  if (managedStart < 0 || managedEnd < 0) {
+  const template = managedBlockRange(
+    managed,
+    startMarker,
+    endMarker,
+    "Managed template",
+  );
+  if (!template) {
     throw new Error("Managed content is missing its marker pair");
   }
 
-  const block = managed
-    .slice(managedStart, managedEnd + endMarker.length)
-    .trimEnd();
-  const existingStart = existing.indexOf(startMarker);
-  const existingEnd =
-    existingStart >= 0 ? existing.indexOf(endMarker, existingStart) : -1;
-
-  if (existingStart >= 0 && existingEnd >= 0) {
-    const existingBlock = existing
-      .slice(existingStart, existingEnd + endMarker.length)
-      .trimEnd();
-    if (existingBlock === block) return existing;
-
-    const before = existing.slice(0, existingStart).trimEnd();
-    const after = existing.slice(existingEnd + endMarker.length).trimStart();
-    return [before, block, after].filter(Boolean).join("\n\n") + "\n";
+  const block = managed.slice(template.start, template.end);
+  const range = managedBlockRange(existing, startMarker, endMarker);
+  if (range) {
+    return existing.slice(0, range.start) + block + existing.slice(range.end);
   }
 
-  const trimmed = existing.trimEnd();
-  return trimmed ? `${trimmed}\n\n${block}\n` : `${block}\n`;
+  if (!existing) {
+    return `${block}\n`;
+  }
+  const eol =
+    existing.includes("\r\n") && !existing.replace(/\r\n/g, "").includes("\n")
+      ? "\r\n"
+      : "\n";
+  return `${existing}${eol}${block}${eol}`;
 }
 
 /** Merge a managed marker block on disk and report whether bytes changed. */

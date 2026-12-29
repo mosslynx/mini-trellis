@@ -797,9 +797,15 @@ describe.skipIf(!hasPython())("session-start memory contract", () => {
       "- .trellis/research/hot-topic.md — ordinary",
       "* `packages/core/README.md` - public API",
       "+ [start the service](<service/docs/start here.md>)",
+      "- [Service Guide](service/docs/start%20here.md#top?v=1) — read before deploy",
     ].join("\n"));
     for (const text of [hook("codex", "manual-catalog").text, buildSessionContext({ directory: tmpDir })]) {
-      expect(text).toContain("- .trellis/research/hot-topic.md — ordinary\n- packages/core/README.md — public API\n- service/docs/start here.md — start the service");
+      expect(text).toContain(
+        "- .trellis/research/hot-topic.md — ordinary\n" +
+          "- packages/core/README.md — public API\n" +
+          "- service/docs/start here.md — start the service\n" +
+          "- service/docs/start here.md — Service Guide — read before deploy",
+      );
       expect(text).not.toContain("invalid catalog");
     }
   });
@@ -1064,17 +1070,15 @@ describe.skipIf(!hasPython())("session-start memory contract", () => {
     expect(result).toContain("- .trellis/spec/pkg-b/frontend/index.md");
   });
 
-  it("Pi refreshes catalog entries and task permissions without duplicating startup context", () => {
-    writeCurrentTask(tmpDir);
-    const initialTask = taskStartupContext(tmpDir);
-    const firstEntry = "- .trellis/research/hot-topic.md — initial catalog reason";
-    const nextEntry = "- .trellis/spec/guides/index.md — updated catalog reason";
-    fs.writeFileSync(path.join(tmpDir, ".trellis/index.md"), firstEntry);
+  function runPiExtension(scenario: string): string {
     const source = fs.readFileSync(
-      path.join(CLI_ROOT, "src/templates/pi/extensions/mini-trellis/index.ts.txt"), "utf8",
+      path.join(CLI_ROOT, "src/templates/pi/extensions/mini-trellis/index.ts.txt"),
+      "utf8",
     );
-    const code = transpileModule(source, { compilerOptions: { module: ModuleKind.ESNext } }).outputText;
-    const result = execFileSync(process.execPath, ["--input-type=module"], {
+    const code = transpileModule(source, {
+      compilerOptions: { module: ModuleKind.ESNext },
+    }).outputText;
+    return execFileSync(process.execPath, ["--input-type=module"], {
       cwd: tmpDir,
       encoding: "utf8",
       env: { ...process.env, TRELLIS_SUBAGENT_CHILD: "0" },
@@ -1082,39 +1086,155 @@ describe.skipIf(!hasPython())("session-start memory contract", () => {
         const { default: extension } = await import(${JSON.stringify(`data:text/javascript;base64,${Buffer.from(code).toString("base64")}`)});
         const handlers = {};
         extension({ on(name, handler) { handlers[name] = handler; } });
-        const fire = systemPrompt => handlers.before_agent_start({ systemPrompt }).systemPrompt;
-        const first = fire('existing');
-        const repeated = fire(first);
-        const fs = await import('node:fs');
-        fs.writeFileSync('.trellis/index.md', ${JSON.stringify(nextEntry)});
-        const catalogChanged = fire(first);
-        const taskFile = '.trellis/tasks/task-one.md';
-        fs.writeFileSync(taskFile, fs.readFileSync(taskFile, 'utf8').replace('- Permission: inspect_only', '- Permission: implement'));
-        const permissionChanged = fire(catalogChanged);
-        const compacted = fire('compacted');
-        fs.unlinkSync('.trellis/index.md');
-        const fallback = fire(permissionChanged);
-        process.stdout.write(JSON.stringify({ first, repeated, catalogChanged, permissionChanged, compacted, fallback }));
+        ${scenario}
       `,
     });
+  }
+
+  it("Pi caches catalog per session, refreshes on lifecycle boundaries, and keeps live task updates uncached", () => {
+    writeCurrentTask(tmpDir);
+    const initialTask = taskStartupContext(tmpDir);
+    const firstEntry = "- .trellis/research/hot-topic.md — initial catalog reason";
+    const nextEntry = "- .trellis/spec/guides/index.md — updated catalog reason";
+    fs.writeFileSync(path.join(tmpDir, ".trellis/index.md"), firstEntry);
+    const result = runPiExtension(`
+      const fire = systemPrompt => handlers.before_agent_start({ systemPrompt }).systemPrompt;
+      const first = fire('existing');
+      const repeated = fire(first);
+      const fs = await import('node:fs');
+      fs.writeFileSync('.trellis/index.md', ${JSON.stringify(nextEntry)});
+      const midSession = fire(first);
+      const taskFile = '.trellis/tasks/task-one.md';
+      fs.writeFileSync(taskFile, fs.readFileSync(taskFile, 'utf8').replace('- Permission: inspect_only', '- Permission: implement'));
+      const permissionChanged = fire(midSession);
+      handlers.session_compact();
+      const compacted = fire('compacted');
+      fs.unlinkSync('.trellis/index.md');
+      handlers.session_start();
+      const fallback = fire(compacted);
+      process.stdout.write(JSON.stringify({ first, repeated, midSession, permissionChanged, compacted, fallback }));
+    `);
     const value = JSON.parse(result);
     expect(value.first).toContain(firstEntry);
     expect(value.first).toContain(initialTask);
     expect(value.first.indexOf(firstEntry)).toBeLessThan(value.first.indexOf("</session-context>"));
     expect(value.repeated).toBe(value.first);
-    expect(value.catalogChanged).toContain(nextEntry);
-    expect(value.catalogChanged).not.toContain(firstEntry);
-    expect(value.catalogChanged).toContain("inspection only");
+    // Catalog stays cached within the session; live task permission updates immediately.
+    expect(value.midSession).toBe(value.first);
+    expect(value.permissionChanged).toContain(firstEntry);
+    expect(value.permissionChanged).toContain("implementation: allowed");
+    expect(value.permissionChanged).not.toContain("inspection only");
     for (const text of [value.permissionChanged, value.compacted, value.fallback]) {
       expect(text.match(/<mini-trellis-startup>/g)).toHaveLength(1);
       expect(text.match(/<current-task>/g)).toHaveLength(1);
       expect(text).toContain("implementation: allowed");
       expect(text).not.toContain("inspection only");
-      assertMemoryPayload(text);
     }
+    assertMemoryPayload(value.compacted);
+    assertMemoryPayload(value.fallback);
     expect(value.compacted).toContain(nextEntry);
+    expect(value.compacted).not.toContain(firstEntry);
     expect(value.fallback).toContain("- .trellis/spec/guides/index.md");
     expect(value.fallback).not.toContain(nextEntry);
+  });
+
+  it("preserves OMP prompt blocks and refreshes the mini block on session changes", () => {
+    const result = runPiExtension(`
+      const fs = await import('node:fs');
+      const fire = systemPrompt =>
+        handlers.before_agent_start({ systemPrompt: Object.freeze(systemPrompt) }).systemPrompt;
+      const base = ['tool catalog', 'tool routes', '<session-context>other</session-context>'];
+      const first = fire(base);
+      const chained = [...first, 'later extension'];
+      const repeated = fire(chained);
+      let current = repeated;
+      const changes = [];
+      for (const name of ['session_switch', 'session_branch', 'session_clear']) {
+        fs.writeFileSync('.trellis/index.md', '- .trellis/spec/guides/mini-memory.md — ' + name);
+        const before = fire(current);
+        handlers[name]({ type: name });
+        const after = fire(before);
+        changes.push({ name, before, after });
+        current = after;
+      }
+      process.stdout.write(JSON.stringify({ first, repeated, changes }));
+    `);
+    const { first, repeated, changes } = JSON.parse(result);
+    const base = ["tool catalog", "tool routes", "<session-context>other</session-context>"];
+    expect(first).toEqual([...base, expect.stringContaining("<mini-trellis-startup>")]);
+    assertMemoryPayload(first[3]);
+    expect(repeated).toEqual([...first, "later extension"]);
+    for (const { name, before, after } of changes) {
+      expect(before[3]).not.toContain(name);
+      expect(after).toEqual([...base, expect.stringContaining(name), "later extension"]);
+    }
+  });
+
+  it("Pi writes structured systemPromptOptions.sections and keeps live task updates uncached", () => {
+    writeCurrentTask(tmpDir);
+    const result = runPiExtension(`
+      const fireSections = (extraSections = {}) => {
+        const systemPromptOptions = { sections: { ...extraSections } };
+        let getterCalls = 0;
+        const event = {
+          systemPromptOptions,
+          get systemPrompt() { getterCalls += 1; return 'rendered'; },
+        };
+        const ret = handlers.before_agent_start(event);
+        return { ret, sections: systemPromptOptions.sections, getterCalls };
+      };
+      const first = fireSections({ other: 'keep-me' });
+      const fs = await import('node:fs');
+      fs.writeFileSync('.trellis/index.md', '- .trellis/spec/guides/mini-memory.md — post-compact-catalog-entry');
+      const taskFile = '.trellis/tasks/task-one.md';
+      fs.writeFileSync(taskFile, fs.readFileSync(taskFile, 'utf8').replace('- Permission: inspect_only', '- Permission: implement'));
+      const midSession = fireSections({ other: 'keep-me' });
+      handlers.session_compact();
+      const afterCompact = fireSections({ other: 'keep-me' });
+      const forcedSections = { other: 'keep-me' };
+      const forcedRet = handlers.before_agent_start({
+        systemPrompt: 'already forced',
+        systemPromptOptions: { sections: forcedSections, forceSystemPrompt: 'already forced' },
+      });
+      process.stdout.write(JSON.stringify({ first, midSession, afterCompact, forcedRet, forcedSections }));
+    `);
+    const value = JSON.parse(result);
+    expect(value.first.ret).toBeUndefined();
+    expect(value.first.getterCalls).toBe(0);
+    expect(value.first.sections.other).toBe("keep-me");
+    expect(value.first.sections.mini_trellis).not.toContain("<mini-trellis-startup>");
+    expect(value.first.sections.mini_trellis).toContain("inspection only");
+    expect(value.midSession.sections.mini_trellis).not.toContain("post-compact-catalog-entry");
+    expect(value.midSession.sections.mini_trellis).toContain("implementation: allowed");
+    expect(value.afterCompact.sections.mini_trellis).toContain("post-compact-catalog-entry");
+    expect(value.afterCompact.sections.mini_trellis).toContain("implementation: allowed");
+    expect(value.forcedSections.mini_trellis).toBeUndefined();
+    expect(value.forcedRet.systemPrompt).toContain("already forced");
+    expect(value.forcedRet.systemPrompt).toContain("<mini-trellis-startup>");
+  });
+
+  it("retries a failed startup catalog on the next turn and caches the recovered entry", () => {
+    const result = runPiExtension(`
+      const fs = await import('node:fs');
+      const script = '.trellis/scripts/common/knowledge_catalog.py';
+      const original = fs.readFileSync(script);
+      const fire = () => {
+        const sections = {};
+        handlers.before_agent_start({ systemPromptOptions: { sections } });
+        return sections.mini_trellis;
+      };
+      fs.writeFileSync('.trellis/index.md', '- .trellis/spec/guides/mini-memory.md — recovered');
+      fs.writeFileSync(script, 'raise SystemExit(1)');
+      const failed = fire();
+      fs.writeFileSync(script, original);
+      const recovered = fire();
+      fs.writeFileSync('.trellis/index.md', '');
+      process.stdout.write(JSON.stringify({ failed, recovered, repeated: fire() }));
+    `);
+    const { failed, recovered, repeated } = JSON.parse(result);
+    expect(failed).toContain("Open .trellis/index.md if present");
+    expect(recovered).toContain("mini-memory.md — recovered");
+    expect(repeated).toBe(recovered);
   });
 
   it("Pi replaces changed task state and restores it after compaction", () => {

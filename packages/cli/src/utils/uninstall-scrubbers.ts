@@ -12,6 +12,7 @@
  */
 
 import { getConfigTemplate as getCodexConfigTemplate } from "../templates/codex/index.js";
+import { managedBlockRange } from "./managed-merge.js";
 
 export interface ScrubResult {
   content: string;
@@ -567,24 +568,24 @@ export function scrubManagedMarkdownBlock(
   startMarker: string,
   endMarker: string,
 ): ScrubResult {
-  const start = content.indexOf(startMarker);
-  if (start === -1) {
-    return { content, fullyEmpty: false };
+  const range = managedBlockRange(content, startMarker, endMarker);
+  if (!range) return { content, fullyEmpty: false };
+  const before = content.slice(0, range.start);
+  const after = content.slice(range.end);
+  const afterTrailingNewlineOnly = /^\r?\n?$/.test(after);
+
+  let result: string;
+  if (before.length === 0 && afterTrailingNewlineOnly) {
+    result = "";
+  } else if (before.length === 0) {
+    result = after.replace(/^(?:\r?\n){1,2}/, "");
+  } else if (afterTrailingNewlineOnly) {
+    result = before.replace(/\r?\n$/, "");
+  } else {
+    const cleanAfter = /\r?\n$/.test(before)
+      ? after.replace(/^(?:\r?\n){1,2}/, "")
+      : after;
+    result = before + cleanAfter;
   }
-
-  const end = content.indexOf(endMarker, start);
-  if (end === -1) {
-    return { content, fullyEmpty: false };
-  }
-
-  const blockEnd = end + endMarker.length;
-  const result = (content.slice(0, start) + content.slice(blockEnd))
-    .replace(/\n{3,}/g, "\n\n")
-    .trimEnd();
-  const normalized = result.length > 0 ? `${result}\n` : "";
-
-  return {
-    content: normalized,
-    fullyEmpty: normalized.trim().length === 0,
-  };
+  return { content: result, fullyEmpty: result.length === 0 };
 }

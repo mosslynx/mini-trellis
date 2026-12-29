@@ -35,6 +35,19 @@ import {
   ANTIGRAVITY_HOOKS_PATH,
   readAntigravityRegistration,
 } from "../utils/antigravity-hooks.js";
+import {
+  MANIFEST_PATH,
+  hashFile,
+  type MiniTrellisManifest,
+} from "../utils/managed-manifest.js";
+import { resolveProjectInstallation } from "../utils/managed-paths.js";
+import {
+  configYamlTemplate,
+  gitignoreTemplate,
+} from "../templates/trellis/index.js";
+import { collectT3DiscussionManagedTemplates } from "../templates/t3-discussion/index.js";
+import { collectTrellisScriptTemplates } from "../templates/extract.js";
+import { needsTrellisMigration } from "./migrate.js";
 
 export interface UninstallOptions {
   yes?: boolean;
@@ -49,14 +62,18 @@ function renderPlan(cwd: string, plan: ManagedRemovalPlan): void {
   const deletePaths = plan.deletions
     .filter((d) => !d.missing)
     .map((d) => d.posixPath);
+  const removeWholeTrellisDir =
+    plan.removeTrellisDir && fs.existsSync(trellisDir);
 
   console.log(
-    chalk.red.bold(`Will be deleted (${deletePaths.length + 1} entries):`),
+    chalk.red.bold(
+      `Will be deleted (${deletePaths.length + (removeWholeTrellisDir ? 1 : 0)} entries):`,
+    ),
   );
   for (const p of deletePaths) {
     console.log(`  ${chalk.red("-")} ${p}`);
   }
-  if (plan.removeTrellisDir && fs.existsSync(trellisDir)) {
+  if (removeWholeTrellisDir) {
     console.log(
       `  ${chalk.red("-")} ${DIR_NAMES.WORKFLOW}/  ${chalk.gray(
         "(entire directory — including specs, research, journals, tasks and plans)",
@@ -81,25 +98,62 @@ function renderPlan(cwd: string, plan: ManagedRemovalPlan): void {
   console.log();
 }
 
-async function promptContinue(): Promise<boolean> {
+async function promptContinue(isT3Discussion: boolean): Promise<boolean> {
   const { proceed } = await inquirer.prompt<{ proceed: boolean }>([
     {
       type: "confirm",
       name: "proceed",
-      message: "Continue?",
-      default: true,
+      message: isT3Discussion
+        ? "Remove mini-trellis managed files from this project?"
+        : "Remove mini-trellis and delete .trellis/ from this project?",
+      default: false,
     },
   ]);
   return proceed;
 }
 
-export function collectUncommittedTrellisData(cwd: string): string[] {
+const MANAGED_TRELLIS_FILES = new Set([
+  ".trellis/.mini-trellis-manifest.json",
+  ".trellis/.developer",
+  ".trellis/.version",
+]);
+
+function isPythonBytecodeUnderScripts(rel: string): boolean {
+  return rel.startsWith(".trellis/scripts/") && /\.py[co]$/.test(rel);
+}
+
+function isManagedTrellisFile(
+  cwd: string,
+  rel: string,
+  scriptTemplates: ReadonlyMap<string, string>,
+  manifest?: MiniTrellisManifest,
+): boolean {
+  if (
+    MANAGED_TRELLIS_FILES.has(rel) ||
+    rel.startsWith(".trellis/.runtime/") ||
+    isPythonBytecodeUnderScripts(rel)
+  ) {
+    return true;
+  }
+  if (!scriptTemplates.has(rel)) return false;
+  const expectedHash = manifest?.files[rel];
+  if (typeof expectedHash === "string" && expectedHash.length > 0) {
+    return hashFile(path.join(cwd, ...rel.split("/"))) === expectedHash;
+  }
+  return true;
+}
+
+export function collectUncommittedTrellisData(
+  cwd: string,
+  manifest?: MiniTrellisManifest,
+): string[] {
   const w = DIR_NAMES.WORKFLOW;
-  const dataDirs = ["spec", "research", "workspace", "work", "tasks"].map(
-    (d) => `${w}/${d}`,
-  );
-  const scope = [...dataDirs, `:(glob,icase)${w}/**/*.md`];
-  const templates = workflowDocumentTemplates();
+  const scriptTemplates = collectTrellisScriptTemplates();
+  const templates = new Map([
+    ...workflowDocumentTemplates(),
+    [`${w}/config.yaml`, configYamlTemplate],
+    [`${w}/.gitignore`, gitignoreTemplate],
+  ]);
   function reproducible(rel: string): boolean {
     const expected = templates.get(rel);
     if (expected === undefined) return false;
@@ -117,7 +171,7 @@ export function collectUncommittedTrellisData(cwd: string): string[] {
       .filter(Boolean);
   try {
     // Include ignored files. Session selection is optional and may have been cleared.
-    const untracked = gitPaths(["ls-files", "--others", "-z", "--", ...scope]);
+    const untracked = gitPaths(["ls-files", "--others", "-z", "--", w]);
     const tracked = gitPaths([
       "status",
       "--porcelain=v1",
@@ -125,16 +179,24 @@ export function collectUncommittedTrellisData(cwd: string): string[] {
       "--untracked-files=no",
       "-z",
       "--",
-      ...scope,
+      w,
     ]);
     return [
       ...new Set([
-        ...tracked.map((entry) => entry.slice(3)),
-        ...untracked.filter((rel) => !reproducible(rel)),
+        ...tracked
+          .map((entry) => entry.slice(3))
+          .filter(
+            (rel) => !isManagedTrellisFile(cwd, rel, scriptTemplates, manifest),
+          ),
+        ...untracked.filter(
+          (rel) =>
+            !isManagedTrellisFile(cwd, rel, scriptTemplates, manifest) &&
+            !reproducible(rel),
+        ),
       ]),
     ];
   } catch {
-    // Without Git, only exact starter documents are known to be recoverable.
+    // Without Git, only exact starter documents and known classic managed files are recoverable.
     const unverified: string[] = [];
     function visit(dir: string): void {
       for (const item of fs.readdirSync(path.join(cwd, dir), {
@@ -143,8 +205,7 @@ export function collectUncommittedTrellisData(cwd: string): string[] {
         const rel = dir + "/" + item.name;
         if (item.isDirectory()) visit(rel);
         else if (
-          (rel.toLowerCase().endsWith(".md") ||
-            dataDirs.some((d) => rel.startsWith(d + "/"))) &&
+          !isManagedTrellisFile(cwd, rel, scriptTemplates, manifest) &&
           !reproducible(rel)
         )
           unverified.push(rel);
@@ -160,7 +221,9 @@ function dirtyUninstallBypassEnabled(): boolean {
 }
 
 function collectOwnedPaths(cwd: string): Record<string, string> {
+  const canonicalRoot = fs.realpathSync(cwd);
   const hashes: Record<string, string> = {};
+  assertSafeManagedPath(canonicalRoot, FILE_NAMES_AGENTS, { followLeaf: true });
   hashes[FILE_NAMES_AGENTS] = "";
   const platforms = getConfiguredPlatforms(cwd);
   for (const id of platforms) {
@@ -180,13 +243,42 @@ function collectOwnedPaths(cwd: string): Record<string, string> {
       });
       if (!templates) continue;
       for (const rel of templates.keys()) {
-        if (id === "zcode" || id === "kiro" || id === "antigravity")
-          assertSafeManagedPath(fs.realpathSync(cwd), rel, {
-            followLeaf: true,
-          });
+        assertSafeManagedPath(canonicalRoot, rel, { followLeaf: true });
         hashes[rel] = "";
       }
     }
+  }
+  return hashes;
+}
+
+function collectT3DiscussionOwnedPaths(
+  root: string,
+  manifest?: MiniTrellisManifest,
+): Record<string, string> {
+  const canonicalRoot = fs.realpathSync(root);
+  const hashes: Record<string, string> = {
+    [FILE_NAMES_AGENTS]: "",
+  };
+  if (manifest) {
+    const managed = collectT3DiscussionManagedTemplates();
+    for (const [rel, recordedHash] of Object.entries(manifest.files)) {
+      if (!managed.has(rel)) continue;
+      if (typeof recordedHash !== "string" || recordedHash.length === 0)
+        continue;
+      const abs = assertSafeManagedPath(canonicalRoot, rel, {
+        followLeaf: true,
+      });
+      const actualHash = hashFile(abs);
+      if (actualHash !== null && actualHash === recordedHash) {
+        hashes[rel] = recordedHash;
+      }
+    }
+  }
+  const manifestAbs = assertSafeManagedPath(canonicalRoot, MANIFEST_PATH, {
+    followLeaf: true,
+  });
+  if (fs.existsSync(manifestAbs)) {
+    hashes[MANIFEST_PATH] = "";
   }
   return hashes;
 }
@@ -199,23 +291,48 @@ export async function uninstall(options: UninstallOptions = {}): Promise<void> {
     process.exit(1);
   }
 
-  const cwd = process.cwd();
-  const trellisDir = path.join(cwd, DIR_NAMES.WORKFLOW);
+  const installation = resolveProjectInstallation(process.cwd());
+  if (installation.kind === "corrupt") {
+    throw new ManagedAssetConflict(MANIFEST_PATH, installation.detail);
+  }
 
-  if (!fs.existsSync(trellisDir)) {
-    console.log(
-      chalk.gray(
-        "mini-trellis is not installed in this project (no .trellis/ directory found).",
-      ),
+  if (
+    installation.kind === "legacy" ||
+    (installation.kind !== "t3-discussion" &&
+      needsTrellisMigration(installation.root, installation.agentsBlock, false))
+  ) {
+    throw new Error(
+      "Legacy Trellis workflow detected; run mini-trellis migrate --dry-run or remove it manually before uninstalling.",
     );
+  }
+
+  if (installation.kind === "none") {
+    console.log(chalk.gray("mini-trellis is not installed in this project."));
     return;
   }
 
-  const hashes = collectOwnedPaths(cwd);
-  const plan = buildManagedRemovalPlan(cwd, hashes);
-  renderPlan(cwd, plan);
+  const root = installation.root;
+  const isT3Discussion = installation.kind === "t3-discussion";
+  const manifest = installation.manifest;
+  const hashes = isT3Discussion
+    ? collectT3DiscussionOwnedPaths(root, manifest)
+    : collectOwnedPaths(root);
+  const plan = buildManagedRemovalPlan(root, hashes, { manifest });
+  if (isT3Discussion) {
+    plan.removeTrellisDir = false;
+  }
+  renderPlan(root, plan);
+  if (isT3Discussion && !installation.manifest) {
+    console.warn(
+      chalk.yellow(
+        `Note: ${MANIFEST_PATH} is missing; only the managed AGENTS.md block will be removed.`,
+      ),
+    );
+  }
 
-  const uncommitted = collectUncommittedTrellisData(cwd);
+  const uncommitted = isT3Discussion
+    ? []
+    : collectUncommittedTrellisData(root, manifest);
   if (uncommitted.length > 0) {
     console.warn(
       chalk.red.bold(
@@ -230,7 +347,9 @@ export async function uninstall(options: UninstallOptions = {}): Promise<void> {
       console.warn(chalk.red(`    … and ${uncommitted.length - 20} more`));
     }
     console.warn(
-      chalk.yellow("Commit or stash them first if you want to keep them.\n"),
+      chalk.yellow(
+        "Back up these files outside .trellis/ first, including files ignored by Git.\n",
+      ),
     );
   }
 
@@ -243,7 +362,7 @@ export async function uninstall(options: UninstallOptions = {}): Promise<void> {
     console.error(
       chalk.red(
         "Refusing to uninstall with --yes while .trellis/ has uncommitted user data. " +
-          "Commit or stash it, re-run without --yes, or set TRELLIS_ALLOW_DIRTY_UNINSTALL=1.",
+          "Back up the files first. Run without --yes to review and confirm removal.",
       ),
     );
     process.exit(1);
@@ -261,14 +380,14 @@ export async function uninstall(options: UninstallOptions = {}): Promise<void> {
       process.exit(1);
     }
 
-    const ok = await promptContinue();
+    const ok = await promptContinue(isT3Discussion);
     if (!ok) {
       console.log(chalk.yellow("Uninstall cancelled. No files modified."));
       return;
     }
   }
 
-  const summary = executeManagedRemovalPlan(cwd, plan);
+  const summary = executeManagedRemovalPlan(root, plan);
 
   console.log();
   console.log(

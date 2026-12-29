@@ -3,50 +3,64 @@ import {
   mergeJsonValues,
   mergeManagedBlock,
 } from "../../src/utils/managed-merge.js";
+import { scrubManagedMarkdownBlock } from "../../src/utils/uninstall-scrubbers.js";
 
 describe("managed merge helpers", () => {
-  it("replaces only the managed AGENTS block", () => {
-    const existing =
-      "# My rules\n\n<!-- TRELLIS:START -->\nold\n<!-- TRELLIS:END -->\n\nKeep this.";
-    const managed = "<!-- TRELLIS:START -->\nnew\n<!-- TRELLIS:END -->";
-    expect(
-      mergeManagedBlock(
-        existing,
-        managed,
-        "<!-- TRELLIS:START -->",
-        "<!-- TRELLIS:END -->",
-      ),
-    ).toBe(
-      "# My rules\n\n<!-- TRELLIS:START -->\nnew\n<!-- TRELLIS:END -->\n\nKeep this.\n",
+  const start = "<!-- TRELLIS:START -->";
+  const end = "<!-- TRELLIS:END -->";
+  const block = `${start}\nmini\n${end}`;
+
+  it.each([
+    ["missing end", start],
+    ["missing start", end],
+    ["reversed", `${end}\n${start}`],
+    ["nested start", `${start}\nKeep this.\n${block}`],
+    ["extra start", `${block}\n${start}`],
+    ["extra end", `${block}\n${end}`],
+    ["leading end", `${end}\n${block}`],
+    ["two blocks", `${block}\nKeep this.\n${block}`],
+  ])("rejects %s in the file or template", (_, malformed) => {
+    expect(() => mergeManagedBlock(malformed, block, start, end)).toThrow(
+      /marker/i,
+    );
+    expect(() => mergeManagedBlock(block, malformed, start, end)).toThrow(
+      /marker/i,
     );
   });
 
-  it("appends a managed block without dropping existing instructions", () => {
-    expect(
-      mergeManagedBlock(
-        "# My rules\n",
-        "<!-- TRELLIS:START -->\nmini\n<!-- TRELLIS:END -->",
-        "<!-- TRELLIS:START -->",
-        "<!-- TRELLIS:END -->",
-      ),
-    ).toBe(
-      "# My rules\n\n<!-- TRELLIS:START -->\nmini\n<!-- TRELLIS:END -->\n",
-    );
+  it("replaces only the managed block, including on repeated refresh", () => {
+    const before = "# My rules  \r\n\r\n";
+    const after = "\r\n\r\n    Keep this.\r\n";
+    const existing = before + start + "\nold\n" + end + after;
+    const merged = mergeManagedBlock(existing, block, start, end);
+    expect(merged).toBe(before + block + after);
+    expect(mergeManagedBlock(merged, block, start, end)).toBe(merged);
   });
 
-  it("keeps the whole file byte-stable when the managed block is unchanged", () => {
-    const existing =
-      "Rules\n\n<!-- TRELLIS:START -->\nmini\n<!-- TRELLIS:END -->\n\nUser footer\n";
-    const managed = "<!-- TRELLIS:START -->\nmini\n<!-- TRELLIS:END -->";
-    expect(
-      mergeManagedBlock(
-        existing,
-        managed,
-        "<!-- TRELLIS:START -->",
-        "<!-- TRELLIS:END -->",
-      ),
-    ).toBe(existing);
-  });
+  it.each([
+    ["", "", "\n"],
+    ["# My rules  ", "\n", "\n"],
+    ["# My rules\n", "\n", "\n"],
+    ["# My rules\r\n\r\n", "\r\n", "\r\n"],
+  ])(
+    "appends a single block without changing existing instructions (%#)",
+    (existing, sep, eol) => {
+      const merged = mergeManagedBlock(existing, block, start, end);
+      expect(merged).toBe(existing + sep + block + eol);
+      expect(mergeManagedBlock(merged, block, start, end)).toBe(merged);
+    },
+  );
+
+  it.each(["first\n\n\nsecond  \n", "hi", "hi\n", "hi\n\n", "\n ", "# Rules\r\n\r\n"])(
+    "round-trips user whitespace byte-for-byte across append and scrub (%j)",
+    (existing) => {
+      const merged = mergeManagedBlock(existing, block, start, end);
+      expect(scrubManagedMarkdownBlock(merged, start, end)).toEqual({
+        content: existing,
+        fullyEmpty: false,
+      });
+    },
+  );
 
   it("preserves user JSON values and adds missing arrays", () => {
     expect(

@@ -7,10 +7,24 @@ import { homedir } from "node:os";
 type JsonObject = Record<string, unknown>;
 
 interface PiExtensionContext {
+  cwd?: string;
   ui?: {
     notify?: (msg: string, type?: "info" | "warning" | "error") => void;
   };
 }
+
+interface BeforeAgentStartEvent {
+  systemPrompt?: string | string[];
+  systemPromptOptions?: {
+    cwd?: string;
+    sections?: Record<string, string>;
+    forceSystemPrompt?: string;
+  };
+}
+
+const SECTION_NAME = "mini_trellis";
+const PREVIOUS_STARTUP =
+  /(?:\n\n)?<mini-trellis-startup>[\s\S]*?<\/mini-trellis-startup>/g;
 
 function exists(p: string): boolean {
   try {
@@ -85,12 +99,10 @@ function currentTaskContext(root: string): string | null {
   }
 }
 
-function buildStartupContext(root: string): string {
-  const task = currentTaskContext(root);
-  let entry: string;
+function readCatalog(root: string): string | undefined {
   try {
     const script = join(root, ".trellis", "scripts", "common", "knowledge_catalog.py");
-    entry = execFileSync(process.platform === "win32" ? "python" : "python3", ["-I", "-X", "utf8", script], {
+    return execFileSync(process.platform === "win32" ? "python" : "python3", ["-I", "-X", "utf8", script], {
       cwd: root,
       input: specIndexes(root).join("\n"),
       encoding: "utf8",
@@ -98,10 +110,13 @@ function buildStartupContext(root: string): string {
       stdio: ["pipe", "pipe", "pipe"],
     }).trim();
   } catch {
-    entry = "Open .trellis/index.md if present, or the relevant .trellis/spec/ index.";
+    return undefined;
   }
-  return `<session-context>
-mini-trellis memory is available on demand. Do not announce this hook.
+}
+
+function buildStartupBody(catalog: string | undefined): string {
+  const entry = catalog ?? "Open .trellis/index.md if present, or the relevant .trellis/spec/ index.";
+  return `mini-trellis memory is available on demand. Do not announce this hook.
 Use \`mini-trellis mem docs <query>\` for relevant prior decisions or conventions;
 include the affected path/identifier when useful. Unrelated edits need no history lookup.
 Use \`mini-trellis mem read <ref>\` only if an excerpt lacks needed context or qualifiers.
@@ -110,8 +125,7 @@ use \`mini-trellis mem search <keyword>\` for missing dialogue evidence. Never t
 Keep confirmed decisions in \`.trellis/research/<topic>.md\` and lasting rules in \`.trellis/spec/\`.
 A rejected approach that later work should not retry can be recorded and labeled rejected.
 Record with \`/mini-trellis-remember\` or \`python3 ./.trellis/scripts/add_session.py\`. Ordinary edits and unconfirmed
-guesses are not new decisions. Do not create a git commit unless the user explicitly asks.
-${entry ? `${entry}\n` : ""}</session-context>` + (task ? `\n<current-task>\n${task}\n</current-task>` : "");
+guesses are not new decisions. Do not create a git commit unless the user explicitly asks.${entry ? `\n${entry}` : ""}`;
 }
 
 export default function trellisExtension(pi: {
@@ -121,14 +135,61 @@ export default function trellisExtension(pi: {
   ) => void;
 }): void {
   if (process.env.TRELLIS_SUBAGENT_CHILD === "1") return;
-  const root = findRoot(process.cwd() || homedir());
+  let cache: { root: string; body: string } | undefined;
 
-  pi.on?.("before_agent_start", (event) => {
-    const cur = (event as { systemPrompt?: string }).systemPrompt ?? "";
-    const startup = buildStartupContext(root);
-    const base = cur.replace(/<mini-trellis-startup>[\s\S]*?<\/mini-trellis-startup>/g, "").trimEnd();
+  const resetCache = (): void => {
+    cache = undefined;
+  };
+  const getStartupBody = (root: string): string => {
+    if (cache?.root === root) return cache.body;
+    const catalog = readCatalog(root);
+    const body = buildStartupBody(catalog);
+    cache = catalog === undefined ? undefined : { root, body };
+    return body;
+  };
+
+  pi.on?.("session_start", resetCache);
+  pi.on?.("session_compact", resetCache);
+  pi.on?.("session_tree", resetCache);
+  // OMP can switch or clear sessions without another session_start.
+  pi.on?.("session_switch", resetCache);
+  pi.on?.("session_branch", resetCache);
+  pi.on?.("session_clear", resetCache);
+
+  pi.on?.("before_agent_start", (event, ctx) => {
+    const before = event as BeforeAgentStartEvent;
+    const options = before.systemPromptOptions;
+    const root = findRoot(ctx?.cwd || options?.cwd || process.cwd() || homedir());
+    const body = getStartupBody(root);
+    const task = currentTaskContext(root);
+    if (
+      options &&
+      typeof options.sections === "object" &&
+      options.sections !== null &&
+      !Array.isArray(options.sections) &&
+      options.forceSystemPrompt === undefined
+    ) {
+      options.sections[SECTION_NAME] = task
+        ? `${body}\n\n<current-task>\n${task}\n</current-task>`
+        : body;
+      return;
+    }
+
+    const cur = before.systemPrompt ?? "";
+    const startup =
+      `<mini-trellis-startup>\n<session-context>\n${body}\n</session-context>` +
+      (task ? `\n<current-task>\n${task}\n</current-task>` : "") +
+      "\n</mini-trellis-startup>";
+    if (Array.isArray(cur)) {
+      // OMP keeps the tool catalog and routing instructions in separate blocks.
+      const blocks = cur.slice();
+      const index = blocks.findIndex((block) => block.match(PREVIOUS_STARTUP)?.[0] === block);
+      blocks[index < 0 ? blocks.length : index] = startup;
+      return { systemPrompt: blocks };
+    }
+    const base = cur.replace(PREVIOUS_STARTUP, "").trimEnd();
     return {
-      systemPrompt: [base, `<mini-trellis-startup>\n${startup}\n</mini-trellis-startup>`].filter(Boolean).join("\n\n"),
+      systemPrompt: [base, startup].filter(Boolean).join("\n\n"),
     };
   });
 

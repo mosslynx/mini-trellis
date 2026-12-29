@@ -21,12 +21,21 @@ export { readMemContext } from "./context.js";
 export { queryTerms, matchTerms, excerptAround } from "./lexical.js";
 
 export { discoverDocs, resolveProjectRoot } from "./docs.js";
+export type {
+  DiscoveredDoc,
+  DiscoverDocsOptions,
+  DocDiscovery,
+} from "./docs.js";
 
-export { recallMem, readMemRefs } from "./recall.js";
+export { recallMem, readMemRefs, summarizeWarnings } from "./recall.js";
 
 export { parseDocLineage, resolveSupersededBy } from "./lineage.js";
 export { checkKnowledge } from "./check.js";
-export type { KnowledgeIssue, KnowledgeReport } from "./check.js";
+export type {
+  CheckKnowledgeOptions,
+  KnowledgeIssue,
+  KnowledgeReport,
+} from "./check.js";
 
 export { listMemProjects } from "./projects.js";
 
@@ -58,6 +67,7 @@ export type {
   ExtractMemDialogueOptions,
   ListMemProjectsOptions,
   RecallSourceKind,
+  DocumentScanOptions,
   RecallScope,
   RecallStrength,
   RecallHit,

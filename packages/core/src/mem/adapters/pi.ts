@@ -21,8 +21,11 @@ import {
   isBootstrapTurn,
 } from "../dialogue.js";
 import { inRangeOverlap, sameProject } from "../filter.js";
-import { readJsonl, readJsonlFirst } from "../internal/jsonl.js";
+import { readJsonl } from "../internal/jsonl.js";
 import {
+  OMP_AGENT_DIR,
+  ompProjectDirFromCwd,
+  ompSessionRoots,
   PI_AGENT_DIR,
   piProjectDirFromCwd,
   piSessionRoots,
@@ -67,6 +70,9 @@ interface PiEntry {
   parentId?: string | null;
   timestamp?: string;
   cwd?: string;
+  title?: string;
+  parentSession?: string;
+  forkTrigger?: string;
   message?: PiMessage;
   summary?: string;
   firstKeptEntryId?: string;
@@ -78,6 +84,13 @@ interface PiEntry {
   fromId?: string;
 }
 
+interface PiStoreConfig {
+  platform: "pi" | "omp";
+  defaultRoot: string;
+  sessionRoots: (cwd?: string) => string[];
+  projectDirFromCwd: (cwd: string) => string;
+}
+
 interface PiBuilt {
   turns: DialogueTurn[];
   events: TaskPyEvent[];
@@ -85,24 +98,75 @@ interface PiBuilt {
 
 // ---------- list ----------
 
-export function piListSessions(f: MemFilter): MemSessionInfo[] {
-  const out: MemSessionInfo[] = [];
-  for (const filePath of candidateFiles(f)) {
-    const header = readJsonlFirst<PiEntry>(filePath);
-    if (header?.type !== "session") continue;
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
 
-    const id = typeof header.id === "string" ? header.id : idFromFile(filePath);
+/** Pi writes `type: "session"` on line 1; OMP v19 writes a `type: "title"`
+ * slot on line 1 and `type: "session"` on line 2. Stop immediately after the
+ * session header so unmatched multi-MB files are never fully read. */
+function readPiHeader(filePath: string): {
+  header?: PiEntry;
+  slotTitle?: string;
+} {
+  let header: PiEntry | undefined;
+  let slotTitle: string | undefined;
+  let seen = 0;
+  readJsonl<PiEntry>(filePath, (entry) => {
+    seen++;
+    if (entry.type === "title") {
+      slotTitle = nonEmptyString(entry.title) ?? slotTitle;
+      if (seen >= 2) return "stop";
+      return;
+    }
+    if (entry.type === "session") {
+      header = entry;
+      return "stop";
+    }
+    return "stop";
+  });
+  return { header, slotTitle };
+}
+
+function normFileKey(filePath: string): string {
+  const resolved = path.resolve(filePath);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function listStoreSessions(
+  config: PiStoreConfig,
+  f: MemFilter,
+  discoveryCwd?: string,
+): MemSessionInfo[] {
+  const records: {
+    session: MemSessionInfo;
+    parentSessionFile?: string;
+  }[] = [];
+  const fileToId = new Map<string, string | undefined>();
+  for (const filePath of candidateFiles(config, f, discoveryCwd)) {
+    const { header, slotTitle } = readPiHeader(filePath);
+    if (!header) continue;
+
+    const headerId = nonEmptyString(header.id);
+    const id = headerId ?? idFromFile(filePath);
+    fileToId.set(normFileKey(filePath), headerId);
     const cwd = typeof header.cwd === "string" ? header.cwd : undefined;
     if (f.cwd && !sameProject(cwd, f.cwd)) continue;
 
-    let title: string | undefined;
+    let title: string | undefined = slotTitle ?? nonEmptyString(header.title);
     let lastActivityMs: number | undefined;
     readJsonl<PiEntry>(filePath, (entry) => {
       if (entry.type === "session_info") {
-        title =
-          typeof entry.name === "string" && entry.name.trim()
-            ? entry.name.trim()
-            : undefined;
+        title = nonEmptyString(entry.name);
+        return;
+      }
+      if (entry.type === "title_change") {
+        title = nonEmptyString(entry.title) ?? nonEmptyString(entry.name) ?? title;
+        return;
+      }
+      if (entry.type === "title") {
+        const next = nonEmptyString(entry.title);
+        if (next) title = next;
         return;
       }
       if (entry.type !== "message") return;
@@ -130,21 +194,132 @@ export function piListSessions(f: MemFilter): MemSessionInfo[] {
       typeof header.timestamp === "string" ? header.timestamp : undefined;
     if (!inRangeOverlap(created, updated, f)) continue;
 
-    out.push({
-      platform: "pi",
-      id,
-      title,
-      cwd,
-      created,
-      updated,
-      filePath,
+    const parentSessionFile =
+      header.forkTrigger === "task" && typeof header.parentSession === "string"
+        ? header.parentSession
+        : undefined;
+
+    records.push({
+      session: {
+        platform: config.platform,
+        id,
+        title,
+        cwd,
+        created,
+        updated,
+        filePath,
+      },
+      parentSessionFile,
     });
   }
-  return out;
+
+  for (const { session, parentSessionFile } of records) {
+    if (!parentSessionFile) continue;
+    const key = normFileKey(parentSessionFile);
+    let parentId: string | undefined;
+    if (fileToId.has(key)) {
+      parentId = fileToId.get(key);
+    } else {
+      // Only link when the referenced parent session file actually exists and
+      // declares an explicit header id so filename stems never cross-link.
+      if (fs.existsSync(parentSessionFile)) {
+        parentId = nonEmptyString(readPiHeader(parentSessionFile).header?.id);
+      }
+      fileToId.set(key, parentId);
+    }
+    if (parentId && parentId !== session.id) session.parent_id = parentId;
+  }
+
+  return records.map((r) => r.session);
 }
 
-function candidateFiles(f: MemFilter): string[] {
-  const defaultRoot = path.join(PI_AGENT_DIR, "sessions");
+export function piListSessions(
+  f: MemFilter,
+  discoveryCwd?: string,
+): MemSessionInfo[] {
+  return listStoreSessions(
+    {
+      platform: "pi",
+      defaultRoot: path.join(PI_AGENT_DIR, "sessions"),
+      sessionRoots: piSessionRoots,
+      projectDirFromCwd: piProjectDirFromCwd,
+    },
+    f,
+    discoveryCwd,
+  );
+}
+
+export function ompListSessions(
+  f: MemFilter,
+  discoveryCwd?: string,
+): MemSessionInfo[] {
+  return listStoreSessions(
+    {
+      platform: "omp",
+      defaultRoot: path.join(OMP_AGENT_DIR, "sessions"),
+      sessionRoots: ompSessionRoots,
+      projectDirFromCwd: ompProjectDirFromCwd,
+    },
+    f,
+    discoveryCwd,
+  );
+}
+
+function matchingBucketDirs(
+  root: string,
+  cwd: string,
+  projectDirFromCwd: (dir: string) => string,
+): string[] | undefined {
+  const bases = new Set<string>([path.basename(projectDirFromCwd(cwd))]);
+  try {
+    const real = fs.realpathSync(path.resolve(cwd));
+    bases.add(path.basename(projectDirFromCwd(real)));
+  } catch {
+    // Non-existent target dir: lexical bucket name is sufficient.
+  }
+  if (bases.has("-")) return undefined;
+
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(root, { withFileTypes: true });
+  } catch {
+    return undefined;
+  }
+  const fold = (s: string): string =>
+    process.platform === "win32" ? s.toLowerCase() : s;
+  const matchers = [...bases].map((base) => {
+    const folded = fold(base);
+    if (folded.endsWith("--")) {
+      const prefix = `${folded.slice(0, -2)}-`;
+      return (name: string): boolean => {
+        const fName = fold(name);
+        return (
+          fName === folded || (fName.startsWith(prefix) && fName.endsWith("--"))
+        );
+      };
+    }
+    const prefix = `${folded}-`;
+    return (name: string): boolean => {
+      const fName = fold(name);
+      return fName === folded || fName.startsWith(prefix);
+    };
+  });
+
+  const dirs: string[] = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    if (matchers.some((fn) => fn(entry.name))) {
+      dirs.push(path.join(root, entry.name));
+    }
+  }
+  return dirs.length > 0 ? dirs : undefined;
+}
+
+function candidateFiles(
+  config: PiStoreConfig,
+  f: MemFilter,
+  discoveryCwd?: string,
+): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
 
@@ -152,22 +327,23 @@ function candidateFiles(f: MemFilter): string[] {
     if (!fs.existsSync(root)) return;
     for (const file of walkDir(root)) {
       if (!file.endsWith(".jsonl")) continue;
-      const normalized = path.resolve(file);
+      const normalized = normFileKey(file);
       if (seen.has(normalized)) continue;
       seen.add(normalized);
       out.push(file);
     }
   };
 
-  for (const root of piSessionRoots(f.cwd)) {
-    if (f.cwd && path.resolve(root) === path.resolve(defaultRoot)) {
-      // Fast path: the project dir derived from the cwd. The encoding is
-      // ambiguous when the cwd is (or contains) a symlink — `/tmp` vs
-      // `/private/tmp` produce different names — so fall back to scanning the
-      // whole store; `piListSessions` then scopes by `sameProject`.
-      const derived = piProjectDirFromCwd(f.cwd);
-      if (fs.existsSync(derived)) pushJsonlFiles(derived);
-      else pushJsonlFiles(root);
+  for (const root of config.sessionRoots(f.cwd ?? discoveryCwd)) {
+    if (f.cwd && path.resolve(root) === path.resolve(config.defaultRoot)) {
+      // Include both the checkout root bucket and any subdirectory buckets
+      // (e.g. `-ws` and `-ws-sub`), then let `sameProject` decide membership.
+      const buckets = matchingBucketDirs(root, f.cwd, config.projectDirFromCwd);
+      if (buckets) {
+        for (const dir of buckets) pushJsonlFiles(dir);
+      } else {
+        pushJsonlFiles(root);
+      }
     } else {
       pushJsonlFiles(root);
     }
@@ -176,7 +352,7 @@ function candidateFiles(f: MemFilter): string[] {
 }
 
 function idFromFile(filePath: string): string {
-  const base = path.basename(filePath, ".jsonl");
+  const base = path.posix.basename(filePath.replace(/\\/g, "/"), ".jsonl");
   const underscore = base.indexOf("_");
   return underscore === -1 ? base : base.slice(underscore + 1);
 }
@@ -238,7 +414,7 @@ function piActivePath(
 ): PiEntry[] {
   const entries: PiEntry[] = [];
   readJsonl<PiEntry>(filePath, (entry) => {
-    if (entry.type === "session") return;
+    if (entry.type === "session" || entry.type === "title") return;
     if (typeof entry.id !== "string") return;
     entries.push(entry);
   }, warnings);

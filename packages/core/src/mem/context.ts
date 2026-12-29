@@ -4,17 +4,17 @@
  * top hits.
  */
 
-import { sessionInProject } from "./filter.js";
+import { sameProjectFamily, sessionInProject } from "./filter.js";
 import { excerptAround, windowAt } from "./lexical.js";
+import { countGrepMatches, grepTokens } from "./search.js";
 import {
   buildChildIndex,
+  dedupeFileWarnings,
   extractDialogue,
-  findSessionById,
-  listAll,
+  findSessionWithPool,
   MemSessionNotFoundError,
   resolveFilter,
-  sessionKey,
-  WIDE_LIMIT,
+  sessionFileUnreadable,
 } from "./sessions.js";
 import type {
   DialogueRole,
@@ -110,29 +110,14 @@ export function selectContextTurns(
   let totalHitTurns = 0;
   let anchor: MemContextAnchor = "opening";
 
+  const tokens = grepTokens(grep);
   if (grep) {
-    const tokens = grep.toLowerCase().split(/\s+/).filter(Boolean);
-    const matchCount = (text: string): number => {
-      const hay = text.toLowerCase();
-      if (!tokens.every((tok) => hay.includes(tok))) return 0;
-      let n = 0;
-      for (const tok of tokens) {
-        let from = 0;
-        while (true) {
-          const idx = hay.indexOf(tok, from);
-          if (idx === -1) break;
-          n++;
-          from = idx + tok.length;
-        }
-      }
-      return n;
-    };
     const ranked: { idx: number; role: DialogueRole; hits: number }[] = [];
     for (let i = 0; i < turns.length; i++) {
       const turn = turns[i];
       // Compaction summaries repeat query terms but are not original dialogue.
       if (!turn || turn.kind === "marker") continue;
-      const h = tokens.length === 0 ? 0 : matchCount(turn.text);
+      const h = countGrepMatches(turn.text, tokens);
       if (h > 0) ranked.push({ idx: i, role: turn.role, hits: h });
     }
     totalHitTurns = ranked.length;
@@ -190,14 +175,9 @@ export function selectContextTurns(
         : hitSet.has(i) && neighbors.length
           ? Math.min(available, Math.max(1, Math.floor(maxChars / 2)))
           : available;
-    const tokens = (grep ?? "")
-      .normalize("NFKC")
-      .toLowerCase()
-      .split(/\s+/)
-      .filter(Boolean);
     const text =
       hitSet.has(i) && tokens.length
-        ? excerptAround(t.text, tokens, cap).excerpt
+        ? excerptAround(t.text, tokens, cap, false).excerpt
         : windowAt(t.text, 0, 0, cap).excerpt;
     if (!text) continue;
     out.push({ idx: i, role: t.role, text, isHit: hitSet.has(i) });
@@ -208,18 +188,6 @@ export function selectContextTurns(
   return { turns: out, totalHitTurns, budgetUsed: used, anchor };
 }
 
-function sessionFileUnreadable(
-  warnings: readonly MemWarning[],
-  id: string,
-): boolean {
-  const prefix = `cannot read session ${id} (`;
-  return warnings.some(
-    (warning) =>
-      warning.code === "session-history-unreadable" &&
-      warning.message.startsWith(prefix),
-  );
-}
-
 /** Drill into a single session: top-N hit turns plus surrounding context,
  * char-budgeted. With no `grep`, read up to the latest compaction boundary
  * instead of the session opening. */
@@ -228,7 +196,11 @@ export function readMemContext(
 ): MemContextResult {
   const f = resolveFilter(options.filter);
   const warnings: MemWarning[] = [];
-  const s = findSessionById(options.sessionId, f, warnings);
+  const { session: s, pool } = findSessionWithPool(
+    options.sessionId,
+    f,
+    warnings,
+  );
   if (!s) {
     const ambiguous = warnings.some(
       (warning) =>
@@ -243,7 +215,10 @@ export function readMemContext(
           "environment. It may not have been written yet. Do not bind a different session.",
       });
     }
-    throw new MemSessionNotFoundError(options.sessionId, warnings);
+    throw new MemSessionNotFoundError(
+      options.sessionId,
+      dedupeFileWarnings(warnings),
+    );
   }
 
   const grep = typeof options.grep === "string" ? options.grep : undefined;
@@ -254,12 +229,14 @@ export function readMemContext(
   let turns: DialogueTurn[] = extractDialogue(s, warnings);
   let mergedChildren = 0;
   if (options.includeChildren === true) {
-    const all = listAll(
-      { ...f, cwd: undefined, platform: s.platform, limit: WIDE_LIMIT },
-      warnings,
+    const childIndex = buildChildIndex(
+      pool.filter(
+        (item) =>
+          item.platform === s.platform &&
+          (s.platform === "antigravity" || sameProjectFamily(item, s)),
+      ),
     );
-    const childIndex = buildChildIndex(all);
-    const rawKids = childIndex.get(sessionKey(s)) ?? [];
+    const rawKids = childIndex.get(s) ?? [];
     // Multi-workspace Antigravity parents can span unrelated workspaces; scope
     // descendants to the requested project after walking the full chain, while
     // keeping cross-worktree descendants visible for single-cwd hosts.
@@ -301,6 +278,6 @@ export function readMemContext(
     maxChars,
     anchor: selected.anchor,
     turns: selected.turns,
-    warnings,
+    warnings: dedupeFileWarnings(warnings),
   };
 }

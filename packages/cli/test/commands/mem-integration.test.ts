@@ -39,7 +39,7 @@ vi.mock("node:os", async () => {
   return { ...actual, homedir: () => fakeHome };
 });
 
-const { runMem } = await import("../../src/commands/mem.js");
+const { runMem, fitMemoryOutput } = await import("../../src/commands/mem.js");
 
 // =============================================================================
 // fixture setup
@@ -47,6 +47,7 @@ const { runMem } = await import("../../src/commands/mem.js");
 
 const CLAUDE_PROJECTS = nodePath.join(fakeHome, ".claude", "projects");
 const PI_SESSIONS = nodePath.join(fakeHome, ".pi", "agent", "sessions");
+const OMP_SESSIONS = nodePath.join(fakeHome, ".omp", "agent", "sessions");
 const projectCwd = nodePath.join(fakeHome, "mem-int-project");
 const encodedCwd = projectCwd.replace(/[/\\:_.]/g, "-");
 const projectDir = nodePath.join(CLAUDE_PROJECTS, encodedCwd);
@@ -59,6 +60,49 @@ function piProjectDir(cwd: string): string {
     .replace(/^[/\\]/, "")
     .replace(/[/\\:]/g, "-")}--`;
   return nodePath.join(PI_SESSIONS, safe);
+}
+
+function ompProjectDir(cwd: string): string {
+  const rel = nodePath.relative(fakeHome, nodePath.resolve(cwd));
+  const safe = `-${rel.replace(/[/\\]/g, "-")}`;
+  return nodePath.join(OMP_SESSIONS, safe);
+}
+
+function seedOmpSession(): string {
+  const ompId = "omp-cli-session-01";
+  writeJsonl(
+    nodePath.join(ompProjectDir(projectCwd), `2026-12-28_${ompId}.jsonl`),
+    [
+      { type: "title", title: "OMP Cache Audit" },
+      {
+        type: "session",
+        version: 3,
+        id: ompId,
+        timestamp: "2026-12-28T10:00:00.000Z",
+        cwd: projectCwd,
+      },
+      {
+        type: "message",
+        id: "m1",
+        parentId: null,
+        timestamp: "2026-12-28T10:00:01.000Z",
+        message: { role: "user", content: "Check omp-needle prompt caching" },
+      },
+      {
+        type: "message",
+        id: "m2",
+        parentId: "m1",
+        timestamp: "2026-12-28T10:00:02.000Z",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "text", text: "Verified omp-needle section caching works." },
+          ],
+        },
+      },
+    ],
+  );
+  return ompId;
 }
 
 function writeJsonl(file: string, lines: readonly unknown[]): void {
@@ -202,6 +246,10 @@ describe("runMem subcommand integration", () => {
     vi.restoreAllMocks();
     nodeFs.rmSync(CLAUDE_PROJECTS, { recursive: true, force: true });
     nodeFs.rmSync(nodePath.join(fakeHome, ".pi"), {
+      recursive: true,
+      force: true,
+    });
+    nodeFs.rmSync(nodePath.join(fakeHome, ".omp"), {
       recursive: true,
       force: true,
     });
@@ -956,13 +1004,301 @@ describe("runMem subcommand integration", () => {
     expect(errs.join("\n")).toContain("usage: read <ref...>");
   });
 
+  it("list/search --platform omp --json: reads OMP v19 sessions with line-1 title", () => {
+    const ompId = seedOmpSession();
+    runMem(["list", "--platform", "omp", "--cwd", projectCwd, "--json"]);
+    const listed = JSON.parse(logs[0] ?? "[]") as {
+      id: string;
+      platform: string;
+      title?: string;
+    }[];
+    expect(listed).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          id: ompId,
+          platform: "omp",
+          title: "OMP Cache Audit",
+        }),
+      ]),
+    );
+    logs.length = 0;
+    runMem([
+      "search",
+      "omp-needle",
+      "--platform",
+      "omp",
+      "--cwd",
+      projectCwd,
+      "--json",
+    ]);
+    const hits = JSON.parse(logs[0] ?? "[]") as { session: { id: string } }[];
+    expect(hits[0]?.session.id).toBe(ompId);
+  });
+
+  it("recall --continue and read --continue/--successor paginate results and follow replacements", () => {
+    const research = nodePath.join(projectCwd, ".trellis", "research");
+    nodeFs.mkdirSync(research, { recursive: true });
+    for (const name of ["alpha.md", "beta.md", "gamma.md"]) {
+      nodeFs.writeFileSync(
+        nodePath.join(research, name),
+        `# ${name}\n\npagination-needle content for ${name}\n`,
+      );
+    }
+    runMem([
+      "recall",
+      "pagination-needle",
+      "--source",
+      "docs",
+      "--cwd",
+      projectCwd,
+      "--limit",
+      "1",
+      "--json",
+    ]);
+    const page1 = JSON.parse(logs.join("\n")) as {
+      hits: { path?: string; ref: string }[];
+      next?: string;
+    };
+    expect(page1.hits).toHaveLength(1);
+    expect(page1.next).toBeTruthy();
+
+    logs.length = 0;
+    runMem([
+      "recall",
+      "pagination-needle",
+      "--source",
+      "docs",
+      "--cwd",
+      projectCwd,
+      "--limit",
+      "1",
+      "--continue",
+      page1.next ?? "",
+      "--json",
+    ]);
+    const page2 = JSON.parse(logs.join("\n")) as {
+      hits: { path?: string; ref: string }[];
+    };
+    expect(page2.hits).toHaveLength(1);
+    expect(page2.hits[0]?.path).not.toBe(page1.hits[0]?.path);
+
+    // read --successor opens the verified replacement document.
+    nodeFs.writeFileSync(
+      nodePath.join(research, "v2.md"),
+      "# V2\n\nSUCCESSOR_TARGET_BODY\n",
+    );
+    nodeFs.writeFileSync(
+      nodePath.join(research, "v1.md"),
+      "---\nstatus: superseded\nsuperseded_by: .trellis/research/v2.md\n---\n\n# V1\n\nFOLLOW_ME_NEEDLE\n",
+    );
+    logs.length = 0;
+    runMem([
+      "recall",
+      "FOLLOW_ME_NEEDLE",
+      "--source",
+      "docs",
+      "--cwd",
+      projectCwd,
+      "--json",
+    ]);
+    const oldRef = (
+      JSON.parse(logs.join("\n")) as { hits: { ref: string }[] }
+    ).hits[0]?.ref;
+    expect(oldRef).toBeTruthy();
+
+    logs.length = 0;
+    runMem([
+      "read",
+      "--successor",
+      oldRef ?? "",
+      "--cwd",
+      projectCwd,
+      "--json",
+    ]);
+    const followed = JSON.parse(logs.join("\n")) as {
+      reads: { path?: string; text: string }[];
+    };
+    expect(followed.reads[0]?.path).toBe(".trellis/research/v2.md");
+    expect(followed.reads[0]?.text).toContain("SUCCESSOR_TARGET_BODY");
+  });
+
+  it("fitMemoryOutput summarizes warning floods and caps output in-memory in a single pass", () => {
+    const warnings = Array.from({ length: 40 }, (_, i) => ({
+      code: i % 2 === 0 ? "session-history-unreadable" : "doc-unreadable",
+      message: `unreadable file ${i} with long diagnostic details`,
+    }));
+    const recallResult = {
+      source: "all" as const,
+      hits: [
+        {
+          sourceKind: "doc" as const,
+          ref: "doc:v1:abc",
+          path: "docs/spec.md",
+          excerpt: "A".repeat(400),
+          matchedTerms: ["spec"],
+          strength: "strong" as const,
+        },
+        {
+          sourceKind: "doc" as const,
+          ref: "doc:v1:def",
+          path: "docs/other.md",
+          excerpt: "B".repeat(400),
+          matchedTerms: ["spec"],
+          strength: "strong" as const,
+        },
+      ],
+      totalHits: 2,
+      incomplete: true,
+      truncated: false,
+      warnings,
+      next: "page-2",
+    };
+    for (const budget of [850, 1000]) {
+      let loadCalls = 0;
+      const load = () => {
+        loadCalls += 1;
+        return recallResult;
+      };
+      const out = fitMemoryOutput(load(), budget, (v) => JSON.stringify(v));
+      expect(loadCalls).toBe(1);
+      expect(out).not.toBeNull();
+      expect((out?.length ?? 0) + 1).toBeLessThanOrEqual(budget);
+      const parsed = JSON.parse(out ?? "{}") as {
+        hits: unknown[];
+        warnings: unknown[];
+      };
+      expect(parsed.hits.length).toBeGreaterThanOrEqual(1);
+      expect(parsed.warnings.length).toBeLessThanOrEqual(2);
+    }
+
+    // Tight single-hit budget where adding `excerptTruncated: true` exceeds raw excess:
+    // must trim the excerpt to fit rather than wiping `hits` to `[]`.
+    const singleHitRecall = {
+      source: "docs" as const,
+      hits: [
+        {
+          sourceKind: "doc" as const,
+          ref: "doc:v1:abc",
+          path: "docs/spec.md",
+          excerpt: "A".repeat(250),
+          matchedTerms: ["spec"],
+          strength: "strong" as const,
+        },
+      ],
+      totalHits: 1,
+      incomplete: false,
+      truncated: false,
+      warnings: [],
+    };
+    const rawRecallLen = JSON.stringify(singleHitRecall).length;
+    const tightRecallBudget = rawRecallLen - 5;
+    const fittedRecall = fitMemoryOutput(
+      singleHitRecall,
+      tightRecallBudget,
+      (v) => JSON.stringify(v),
+    );
+    expect(fittedRecall).not.toBeNull();
+    expect((fittedRecall?.length ?? 0) + 1).toBeLessThanOrEqual(
+      tightRecallBudget,
+    );
+    const parsedRecall = JSON.parse(fittedRecall ?? "{}") as {
+      hits: { excerpt: string; excerptTruncated?: boolean }[];
+      truncated: boolean;
+    };
+    expect(parsedRecall.hits).toHaveLength(1);
+    expect(parsedRecall.hits[0]?.excerptTruncated).toBe(true);
+    expect(parsedRecall.hits[0]?.excerpt.length).toBeGreaterThan(150);
+    expect(parsedRecall.truncated).toBe(true);
+
+    // Single read trimmed in-memory must strip stale `reads[0].next` cursor.
+    const singleRead = {
+      reads: [
+        {
+          ref: "doc:v1:abc",
+          sourceKind: "doc" as const,
+          path: "docs/spec.md",
+          text: "A".repeat(300),
+          truncated: false,
+          next: "read:v1:offset300",
+        },
+      ],
+      incomplete: false,
+      truncated: false,
+      warnings: [],
+    };
+    const fittedRead = fitMemoryOutput(singleRead, 420, (v) =>
+      JSON.stringify(v),
+    );
+    expect(fittedRead).not.toBeNull();
+    expect((fittedRead?.length ?? 0) + 1).toBeLessThanOrEqual(420);
+    const parsedRead = JSON.parse(fittedRead ?? "{}") as {
+      reads: { text: string; truncated: boolean; next?: string }[];
+      truncated: boolean;
+    };
+    expect(parsedRead.reads).toHaveLength(1);
+    expect(parsedRead.reads[0]?.truncated).toBe(true);
+    expect(parsedRead.reads[0]?.text.length).toBeLessThan(300);
+    expect(parsedRead.reads[0]?.text.endsWith("…")).toBe(true);
+    expect(parsedRead.reads[0]?.next).toBeUndefined();
+    expect(parsedRead.truncated).toBe(true);
+
+    // P2-2: Dropping `next` alone fits the full untrimmed single hit within budget ->
+    // keep the full excerpt without trimming or setting `excerptTruncated`.
+    const recallWithNext = {
+      source: "docs" as const,
+      hits: [
+        {
+          sourceKind: "doc" as const,
+          ref: "doc:v1:abc",
+          path: "docs/spec.md",
+          excerpt: "B".repeat(220),
+          matchedTerms: ["spec"],
+          strength: "strong" as const,
+        },
+      ],
+      totalHits: 1,
+      incomplete: false,
+      truncated: false,
+      warnings: [],
+      next: "recall:v1:next-page-token-0123456789",
+    };
+    const recallWithoutNext = { ...recallWithNext };
+    delete (recallWithoutNext as { next?: string }).next;
+    const exactNoNextBudget =
+      JSON.stringify({ ...recallWithoutNext, truncated: true }).length + 1;
+    expect(JSON.stringify(recallWithNext).length + 1).toBeGreaterThan(
+      exactNoNextBudget,
+    );
+    const keptFullHit = fitMemoryOutput(
+      recallWithNext,
+      exactNoNextBudget,
+      (v) => JSON.stringify(v),
+    );
+    expect(keptFullHit).not.toBeNull();
+    expect((keptFullHit?.length ?? 0) + 1).toBeLessThanOrEqual(
+      exactNoNextBudget,
+    );
+    const parsedFullHit = JSON.parse(keptFullHit ?? "{}") as {
+      hits: { excerpt: string; excerptTruncated?: boolean }[];
+      truncated: boolean;
+      next?: string;
+    };
+    expect(parsedFullHit.hits).toHaveLength(1);
+    expect(parsedFullHit.hits[0]?.excerpt).toBe("B".repeat(220));
+    expect(parsedFullHit.hits[0]?.excerptTruncated).toBeUndefined();
+    expect(parsedFullHit.truncated).toBe(true);
+    expect(parsedFullHit.next).toBeUndefined();
+  });
+
   // ---------- help / unknown ----------
 
   it("help command prints usage", () => {
     runMem(["help"]);
     const joined = logs.join("\n");
     expect(joined).toContain("mini-trellis mem");
-    expect(joined).toContain("claude|codex|opencode|pi|antigravity|all");
+    expect(joined).toContain("claude|codex|opencode|pi|omp|antigravity|all");
+    expect(joined).toContain("--continue");
+    expect(joined).toContain("--successor");
   });
 
   it("unknown command exits non-zero with 'unknown command' error", () => {

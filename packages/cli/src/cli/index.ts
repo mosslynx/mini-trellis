@@ -62,6 +62,10 @@ program
     "--codebuddy",
     "Include CodeBuddy CLI / IDE commands, skills and SessionStart",
   )
+  .option(
+    "--t3-discussion",
+    "Initialize lightweight T3 Discussion Room profile (hookless, no Python, Git HEAD bootstrap)",
+  )
   .option("-y, --yes", "Skip prompts and use defaults")
   .option(
     "-u, --user <name>",

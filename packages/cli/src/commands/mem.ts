@@ -17,13 +17,14 @@
  * Run `mini-trellis mem help` for the full flag reference.
  */
 
+import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { resolveProjectInstallation } from "../utils/managed-paths.js";
 import { selectedState } from "./task.js";
 
 import {
   checkKnowledge,
-  resolveProjectRoot,
   extractMemDialogue,
   listMemProjects,
   listMemSessions,
@@ -33,6 +34,7 @@ import {
   readMemRefs,
   recallMem,
   searchMemSessions,
+  summarizeWarnings,
 } from "mini-trellis-core/mem";
 import type {
   MemFilter,
@@ -40,6 +42,8 @@ import type {
   MemSessionInfo,
   MemSourceFilter,
   MemSourceKind,
+  RecallReadResult,
+  RecallResult,
 } from "mini-trellis-core/mem";
 
 // ---------- argv ----------
@@ -65,7 +69,7 @@ export function parseArgv(argv: readonly string[]): Argv {
       }
       const key = a.slice(2);
       const next = argv[i + 1];
-      if (next !== undefined && !next.startsWith("--")) {
+      if (key !== "successor" && next !== undefined && !next.startsWith("--")) {
         flags[key] = next;
         i++;
       } else {
@@ -293,37 +297,241 @@ function cmdProjects(argv: Argv): void {
   );
 }
 
-/** Bound rendered stdout too; tiny budgets fail explicitly instead of hiding status. */
-function printMemoryResult<
-  T extends { truncated: boolean; warnings: { message: string }[] },
->(
+function isRecallResult(
+  value: RecallResult | RecallReadResult,
+): value is RecallResult {
+  return "hits" in value;
+}
+
+function fitTrimmed<T>(
+  sourceLength: number,
+  maxChars: number,
+  build: (len: number) => T,
+  render: (value: T) => string,
+): { value: T; output: string } | null {
+  if (sourceLength < 2) return null;
+  let lo = 1;
+  let hi = sourceLength - 1;
+  let best: { value: T; output: string } | null = null;
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const value = build(mid);
+    const output = render(value);
+    if (output.length + 1 <= maxChars) {
+      best = { value, output };
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best;
+}
+
+/** Fit a single fetched result within `maxChars` in-memory without re-running `load()`. */
+export function fitMemoryOutput<T extends RecallResult | RecallReadResult>(
   result: T,
-  records: unknown[],
   maxChars: number,
   render: (value: T) => string,
-): void {
-  let output = render(result);
-  while (output.length + 1 > maxChars && records.length) {
-    records.pop();
-    result.truncated = true;
-    output = render(result);
+): string | null {
+  const renderAny = (value: RecallResult | RecallReadResult): string =>
+    render(value as T);
+  let current: RecallResult | RecallReadResult = result;
+  let output = renderAny(current);
+  if (output.length + 1 <= maxChars) return output;
+
+  if (current.warnings.length > 1) {
+    const summarized = summarizeWarnings(current.warnings);
+    current = { ...current, warnings: summarized };
+    output = renderAny(current);
+    if (output.length + 1 <= maxChars) return output;
+    if (summarized.length > 1) {
+      current = {
+        ...current,
+        warnings: [
+          {
+            code: summarized[0].code,
+            message: `${result.warnings.length} warnings. See stderr for details.`,
+          },
+        ],
+      };
+      output = renderAny(current);
+      if (output.length + 1 <= maxChars) return output;
+    }
   }
+
+  if (isRecallResult(current)) {
+    let recall: RecallResult = current;
+    const hits = recall.hits.slice();
+    while (hits.length > 1 && output.length + 1 > maxChars) {
+      hits.pop();
+      const { next: _dropped, ...rest } = recall;
+      recall = { ...rest, hits, truncated: true };
+      output = renderAny(recall);
+    }
+    if (
+      hits.length === 1 &&
+      output.length + 1 > maxChars &&
+      recall.next !== undefined
+    ) {
+      const { next: _dropped, ...rest } = recall;
+      const withoutNext: RecallResult = { ...rest, truncated: true };
+      const withoutNextOutput = renderAny(withoutNext);
+      if (withoutNextOutput.length + 1 <= maxChars) {
+        recall = withoutNext;
+        output = withoutNextOutput;
+      }
+    }
+    if (hits.length === 1 && output.length + 1 > maxChars) {
+      const { next: _dropped, ...rest } = recall;
+      const first = hits[0];
+      const fitted = fitTrimmed<RecallResult>(
+        first.excerpt.length,
+        maxChars,
+        (len) => ({
+          ...rest,
+          hits: [
+            {
+              ...first,
+              excerpt: `${first.excerpt.slice(0, len)}…`,
+              excerptTruncated: true,
+            },
+          ],
+          truncated: true,
+        }),
+        renderAny,
+      );
+      if (fitted) {
+        recall = fitted.value;
+        output = fitted.output;
+      }
+    }
+    if (hits.length === 1 && output.length + 1 > maxChars) {
+      const { next: _dropped, ...rest } = recall;
+      recall = { ...rest, hits: [], truncated: true };
+      output = renderAny(recall);
+    }
+  } else {
+    let readResult: RecallReadResult = current;
+    const reads = readResult.reads.slice();
+    while (reads.length > 1 && output.length + 1 > maxChars) {
+      reads.pop();
+      readResult = {
+        ...readResult,
+        reads,
+        truncated: true,
+        unreadFrom: reads.length,
+      };
+      output = renderAny(readResult);
+    }
+    if (
+      reads.length === 1 &&
+      output.length + 1 > maxChars &&
+      reads[0].next !== undefined
+    ) {
+      const { next: _dropped, ...firstWithoutNext } = reads[0];
+      const withoutNext: RecallReadResult = {
+        ...readResult,
+        reads: [firstWithoutNext],
+        truncated: true,
+      };
+      const withoutNextOutput = renderAny(withoutNext);
+      if (withoutNextOutput.length + 1 <= maxChars) {
+        readResult = withoutNext;
+        output = withoutNextOutput;
+      }
+    }
+    if (reads.length === 1 && output.length + 1 > maxChars) {
+      const base = readResult;
+      const { next: _dropped, ...firstWithoutNext } = reads[0];
+      const fitted = fitTrimmed<RecallReadResult>(
+        firstWithoutNext.text.length,
+        maxChars,
+        (len) => ({
+          ...base,
+          reads: [
+            {
+              ...firstWithoutNext,
+              text: `${firstWithoutNext.text.slice(0, len)}…`,
+              truncated: true,
+            },
+          ],
+          truncated: true,
+        }),
+        renderAny,
+      );
+      if (fitted) {
+        readResult = fitted.value;
+        output = fitted.output;
+      }
+    }
+    if (reads.length === 1 && output.length + 1 > maxChars) {
+      readResult = {
+        ...readResult,
+        reads: [],
+        truncated: true,
+        unreadFrom: 0,
+      };
+      output = renderAny(readResult);
+    }
+  }
+
+  return output.length + 1 <= maxChars ? output : null;
+}
+
+function printMemoryResult<T extends RecallResult | RecallReadResult>(
+  maxChars: number,
+  load: (budget: number) => T,
+  render: (value: T) => string,
+): void {
+  const result = load(Math.max(0, maxChars - 1));
   printWarnings(result.warnings);
-  if (output.length + 1 > maxChars)
+  const output = fitMemoryOutput(result, maxChars, render);
+  if (output === null) {
     die("output budget cannot fit status; increase --max-chars");
+  }
   console.log(output);
 }
 
+function continuationFlag(argv: Argv): string | undefined {
+  const token = argv.flags.continue;
+  if (token === undefined) return;
+  if (typeof token !== "string" || !token)
+    die("--continue expects the next token");
+  return token;
+}
+
 function cmdCheck(argv: Argv): void {
-  const { cwd = process.cwd(), path: scope } = argv.flags;
+  const {
+    cwd = process.cwd(),
+    path: scope,
+    hygiene: hygieneFlag,
+    "t3-discussion": t3DiscussionFlag,
+  } = argv.flags;
   if (
     argv.positional.length ||
     typeof cwd !== "string" ||
     (scope !== undefined && typeof scope !== "string") ||
-    Object.keys(argv.flags).some((k) => !["json", "path", "cwd"].includes(k))
+    (hygieneFlag !== undefined && hygieneFlag !== true) ||
+    (t3DiscussionFlag !== undefined && t3DiscussionFlag !== true) ||
+    (argv.flags.json !== undefined && argv.flags.json !== true) ||
+    Object.keys(argv.flags).some(
+      (k) => !["json", "path", "cwd", "hygiene", "t3-discussion"].includes(k),
+    )
   )
-    die("usage: mem check [--cwd DIR] [--path PATH] [--json]");
-  const report = checkKnowledge(cwd, scope);
+    die(
+      "usage: mem check [--cwd DIR] [--path PATH] [--hygiene] [--t3-discussion] [--json]",
+    );
+  const installation = resolveProjectInstallation(cwd);
+  if (installation.kind === "corrupt") {
+    die(installation.detail);
+  }
+  const hygiene =
+    hygieneFlag === true ||
+    t3DiscussionFlag === true ||
+    installation.kind === "t3-discussion";
+  const report = hygiene
+    ? checkKnowledge(cwd, scope, { hygiene: true })
+    : checkKnowledge(cwd, scope);
   if (argv.flags.json) {
     console.log(JSON.stringify(report, null, 2));
     return;
@@ -365,66 +573,112 @@ function cmdRecall(argv: Argv): void {
   const platform = buildFilter(argv.flags).platform;
   if (argv.flags.global)
     die("recall is project-scoped; use --cwd to select a project");
+  if (argv.flags.successor)
+    die("--successor is for read with one document ref");
+  const continuation = continuationFlag(argv);
   let preferredPaths: string[] | undefined;
   if (source !== "history" && argv.flags.path === undefined) {
     try {
-      preferredPaths = selectedState(resolveProjectRoot(cwd).root)?.references;
+      const installation = resolveProjectInstallation(cwd);
+      const root = installation.root;
+      if (
+        installation.kind !== "t3-discussion" &&
+        installation.kind !== "corrupt" &&
+        (fs.existsSync(path.join(root, ".trellis", "tasks")) ||
+          fs.existsSync(
+            path.join(root, ".trellis", ".runtime", "plan-sessions"),
+          ) ||
+          fs.existsSync(
+            path.join(root, ".trellis", "scripts", "task_record.py"),
+          ))
+      ) {
+        preferredPaths = selectedState(root)?.references;
+      }
     } catch {
       /* A broken selection must not block independent document lookup. */
     }
   }
-  const result = recallMem({
-    preferredPaths,
-    source,
-    currentOnly: documentsOnly,
-    path: typeof argv.flags.path === "string" ? argv.flags.path : undefined,
-    query,
-    cwd,
-    limit,
-    maxChars: Math.max(0, maxChars - 128),
-    platform,
-  });
-  printMemoryResult(result, result.hits, maxChars, (value) => {
-    if (argv.flags.json) return JSON.stringify(value);
-    const lines: string[] = [];
-    if (source === "all" && argv.flags.path)
+  printMemoryResult(
+    maxChars,
+    (budget) =>
+      recallMem({
+        preferredPaths,
+        source,
+        currentOnly: documentsOnly,
+        path: typeof argv.flags.path === "string" ? argv.flags.path : undefined,
+        query,
+        cwd,
+        limit,
+        maxChars: budget,
+        includeStatus: true,
+        platform,
+        continuation,
+      }),
+    (value) => {
+      if (argv.flags.json) return JSON.stringify(value);
+      const lines: string[] = [];
+      if (source === "all" && argv.flags.path)
+        lines.push(
+          "(--path limits documents only. Project dialogue is included.)",
+        );
+      if (value.incomplete)
+        lines.push(`(${value.source} scan incomplete — see warnings)`);
+      if (value.warnings.some((w) => w.kind === "history-gap"))
+        lines.push("(history has missing content — see warnings)");
+      if (value.next)
+        lines.push(`Continue this query with --continue ${value.next}`);
+      if (value.warnings.some((w) => w.code === "recall-page-invalid"))
+        lines.push(
+          "(search changed or token invalid. Recall again without --continue)",
+        );
+      else if (!value.hits.length)
+        lines.push(
+          value.totalHits
+            ? "(increase --limit or --max-chars to fit a citation)"
+            : value.incomplete
+              ? "(no matches in the scanned sources)"
+              : "(no matches)",
+        );
+      for (const hit of value.hits) {
+        const where = hit.path
+          ? `${hit.path}${hit.line ? `:${hit.line}` : ""}`
+          : `${hit.sourceKind}:${hit.sessionId}`;
+        const lineage =
+          hit.status === "superseded"
+            ? hit.supersededBy
+              ? `  superseded → ${hit.supersededBy}`
+              : "  superseded"
+            : hit.status
+              ? `  ${hit.status}`
+              : "";
+        const fault = hit.lineageFault ? `  lineage ${hit.lineageFault}` : "";
+        lines.push(
+          `\n[${hit.journal ? "journal" : hit.sourceKind}] ${where}${hit.section ? `  § ${hit.section}` : ""}  ${hit.strength}${lineage}${fault}`,
+        );
+        if (hit.relatedTo) lines.push(`  links to ${hit.relatedTo}`);
+        if (hit.omittedTerms)
+          lines.push(`  ${hit.omittedTerms} matched term(s) omitted.`);
+        if (hit.excerptTruncated)
+          lines.push("  Partial excerpt. Use mem read with this ref.");
+        if (hit.successorExcerpt)
+          lines.push(`  successor: ${hit.successorExcerpt}`);
+        if (hit.successorExcerptOmitted)
+          lines.push(
+            "  Open the replacement file with mem read <ref> --successor.",
+          );
+        lines.push(`  ref: ${hit.ref}`, `  ${hit.excerpt}`);
+      }
       lines.push(
-        "(--path limits documents only. Project dialogue is included.)",
+        `\n${value.hits.length} hit(s)${value.totalHits > value.hits.length ? ` of ${value.totalHits}` : ""}`,
       );
-    if (value.incomplete) lines.push("(search incomplete — see warnings)");
-    if (value.truncated)
-      lines.push("(results limited by count or output budget)");
-    if (!value.hits.length)
-      lines.push(
-        value.totalHits
-          ? "(matches exist but do not fit the output budget)"
-          : "(no matches)",
-      );
-    for (const hit of value.hits) {
-      const where = hit.path
-        ? `${hit.path}${hit.line ? `:${hit.line}` : ""}`
-        : `${hit.sourceKind}:${hit.sessionId}`;
-      const lineage =
-        hit.status === "superseded"
-          ? hit.supersededBy
-            ? `  superseded → ${hit.supersededBy}`
-            : "  superseded"
-          : hit.status
-            ? `  ${hit.status}`
-            : "";
-      const fault = hit.lineageFault ? `  lineage ${hit.lineageFault}` : "";
-      lines.push(
-        `\n[${hit.journal ? "journal" : hit.sourceKind}] ${where}${hit.section ? `  § ${hit.section}` : ""}  ${hit.strength}${lineage}${fault}`,
-      );
-      if (hit.successorExcerpt)
-        lines.push(`  successor: ${hit.successorExcerpt}`);
-      lines.push(`  ref: ${hit.ref}`, `  ${hit.excerpt}`);
-    }
-    lines.push(
-      `\n${value.hits.length} hit(s)${value.totalHits > value.hits.length ? ` of ${value.totalHits}` : ""}`,
-    );
-    return lines.join("\n");
-  });
+      const output = lines.join("\n");
+      const hint =
+        "\nTry a project term, identifier, or wording used in the source.";
+      return !value.totalHits && output.length + hint.length + 1 <= maxChars
+        ? output + hint
+        : output;
+    },
+  );
 }
 
 function cmdRead(argv: Argv): void {
@@ -437,33 +691,68 @@ function cmdRead(argv: Argv): void {
     "--max-chars",
     4000,
   );
-  const result = readMemRefs({
-    refs,
-    cwd,
-    maxChars: Math.max(0, maxChars - 128),
-  });
-  printMemoryResult(result, result.reads, maxChars, (value) => {
-    if (argv.flags.json) return JSON.stringify(value);
-    const lines = value.truncated ? ["(read output truncated by budget)"] : [];
-    for (const read of value.reads) {
-      const hint =
-        read.status === "superseded"
-          ? read.supersededBy
-            ? `superseded by: ${read.supersededBy}`
-            : "superseded"
-          : read.status;
-      const fault = read.lineageFault
-        ? `lineage ${read.lineageFault}`
-        : undefined;
-      lines.push(
-        `\n--- ${read.ref}${read.changed ? " (changed)" : ""}`,
-        ...(hint ? [hint] : []),
-        ...(fault ? [fault] : []),
-        read.text,
-      );
-    }
-    return lines.join("\n");
-  });
+  const continuation = continuationFlag(argv);
+  const successor = argv.flags.successor === true;
+  if (
+    (successor && continuation) ||
+    ((successor || continuation) && refs.length !== 1)
+  )
+    die("use --continue or --successor with one document ref");
+  printMemoryResult(
+    maxChars,
+    (budget) =>
+      readMemRefs({
+        refs,
+        cwd,
+        maxChars: budget,
+        includeStatus: true,
+        continuation,
+        successor,
+      }),
+    (value) => {
+      if (argv.flags.json) return JSON.stringify(value);
+      const lines = value.truncated
+        ? ["(read output truncated by budget)"]
+        : [];
+      if (value.unreadFrom !== undefined) {
+        lines.push(
+          value.unreadFrom === 0
+            ? "Increase --max-chars to fit the first unread ref."
+            : `Read the remaining refs starting at argument ${value.unreadFrom + 1}.`,
+        );
+      }
+      for (const read of value.reads) {
+        const hint =
+          read.status === "superseded"
+            ? read.supersededBy
+              ? `superseded by: ${read.supersededBy}`
+              : "superseded"
+            : read.status;
+        const fault = read.lineageFault
+          ? `lineage ${read.lineageFault}`
+          : undefined;
+        lines.push(
+          `\n--- ${read.ref}${read.changed ? " (changed)" : ""}`,
+          ...(hint ? [hint] : []),
+          ...(fault ? [fault] : []),
+          ...(read.line
+            ? [
+                read.offset === undefined
+                  ? `Partial source. Continue at ${read.path}:${read.line}`
+                  : `${read.path}:${read.line} (offset ${read.offset})`,
+              ]
+            : read.path
+              ? [read.path]
+              : []),
+          ...(read.next
+            ? [`Read this ref again with --continue ${read.next}`]
+            : []),
+          read.text,
+        );
+      }
+      return lines.join("\n");
+    },
+  );
 }
 
 function cmdContext(argv: Argv): void {
@@ -503,7 +792,7 @@ function cmdContext(argv: Argv): void {
   } catch (error) {
     if (error instanceof MemSessionNotFoundError) {
       printWarnings(error.warnings);
-      die(`session not found: ${id}`);
+      die(error.message);
     }
     throw error;
   }
@@ -591,7 +880,7 @@ function cmdExtract(argv: Argv): void {
   } catch (error) {
     if (error instanceof MemSessionNotFoundError) {
       printWarnings(error.warnings);
-      die(`session not found: ${id}`);
+      die(error.message);
     }
     throw error;
   }
@@ -638,10 +927,10 @@ function cmdExtract(argv: Argv): void {
 }
 
 function cmdHelp(): void {
-  console.log(`mini-trellis mem — list/search Claude/Codex/OpenCode/Pi/Antigravity sessions
+  console.log(`mini-trellis mem — list/search Claude/Codex/OpenCode/Pi/OMP/Antigravity sessions
 
 commands:
-  check [--path PATH]           inspect local Markdown, links, duplicates and rule candidates (read-only)
+  check [--path PATH] [--hygiene] inspect local Markdown, links, duplicates and rule candidates (read-only)
   docs <query> [--path PATH]     find project documents only; excludes archive/legacy, journals and tasks
   recall <query>                find project documents and past dialogue (default 3 hits)
   read <ref...>                 expand refs copied from recall (one batch budget)
@@ -659,6 +948,8 @@ flags:
   --until YYYY-MM-DD                     inclusive upper bound
   --global                               include all projects (default: cwd-scoped)
   --source docs|history|all             recall sources (default all). --path limits documents only
+  --continue <next>                      recall: same query, next results / read: same doc ref, unread text
+  --successor                            read: open the verified replacement of one document
   --cwd <path>                           override the project cwd
   --limit N                              cap output (default 50)
   --grep KW                              extract / context: filter turns by keyword (multi-token AND)
@@ -666,7 +957,8 @@ flags:
   --around N                             context: turns of surrounding context per hit (default 1)
   --max-chars N                          context: text budget 6000; recall/read: stdout 3000/4000
                                          (includes refs, titles, status; diagnostics on stderr)
-  --include-children                     search / context: merge OpenCode or Antigravity sub-agent sessions into parent
+  --include-children                     search / context: merge OpenCode, OMP, or Antigravity sub-agent sessions into parent
+  --hygiene                              check: enable T3 Discussion Room doc hygiene rules (auto in t3-discussion profile)
   --json                                 emit JSON
   --help, -h                             show this help
 
@@ -683,7 +975,7 @@ organize selected history:
   supplied Markdown/text exports into existing project documents.
   context is an excerpt; extract is unbounded (redirect large sessions to a
   temporary file and read bounded pages). No automatic history scan or commit.
-  Native history: Claude, Codex, OpenCode V1, Pi, Antigravity. OpenCode V2, CodeBuddy,
+  Native history: Claude, Codex, OpenCode V1, Pi, OMP, Antigravity. OpenCode V2, CodeBuddy,
   Cursor and DeepSeek Harness raw history are not parsed.
 `);
 }

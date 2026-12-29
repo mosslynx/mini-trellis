@@ -9,6 +9,7 @@ import {
   createWorkflowStructure,
   ensureTrellisGitignore,
 } from "../configurators/workflow.js";
+import { initT3Discussion } from "../configurators/t3-discussion.js";
 import { needsTrellisMigration } from "./migrate.js";
 import {
   getInitToolChoices,
@@ -27,12 +28,23 @@ import {
   type PlatformConfigureOptions,
 } from "../configurators/shared.js";
 import { AI_TOOLS, type CliFlag } from "../types/ai-tools.js";
-import { DIR_NAMES, FILE_NAMES, PATHS } from "../constants/paths.js";
+import { FILE_NAMES, PATHS } from "../constants/paths.js";
 import { agentsMdContent } from "../templates/markdown/index.js";
 import { collectTrellisScriptTemplates } from "../templates/extract.js";
 import { setWriteMode, type WriteMode } from "../utils/file-writer.js";
 import { mergeManagedBlockFile } from "../utils/managed-merge.js";
-import { updateManifestForTemplates } from "../utils/managed-manifest.js";
+import { ManagedAssetConflict } from "../utils/managed-path-safety.js";
+import {
+  resolveProjectInstallation,
+  samePath,
+  TRELLIS_BLOCK_END,
+  TRELLIS_BLOCK_START,
+} from "../utils/managed-paths.js";
+import {
+  MANIFEST_PATH,
+  updateManifestForTemplates,
+  type MiniTrellisManifest,
+} from "../utils/managed-manifest.js";
 import { parseOpenCodeVersion } from "../utils/opencode-version.js";
 import {
   isCwdHomedir,
@@ -228,6 +240,7 @@ export interface InitOptions {
   zcode?: boolean;
   kiro?: boolean;
   antigravity?: boolean;
+  t3Discussion?: boolean;
   opencodeVersion?: string;
   yes?: boolean;
   user?: string;
@@ -260,8 +273,8 @@ async function createRootFiles(cwd: string): Promise<void> {
   const changed = mergeManagedBlockFile(
     agentsPath,
     agentsMdContent,
-    "<!-- TRELLIS:START -->",
-    "<!-- TRELLIS:END -->",
+    TRELLIS_BLOCK_START,
+    TRELLIS_BLOCK_END,
   );
   if (changed)
     console.log(chalk.blue("📄 Updated mini-trellis block in AGENTS.md"));
@@ -288,6 +301,7 @@ function updateManagedManifest(
   cwd: string,
   tools: string[],
   context: PlatformConfigureOptions = {},
+  existingManifest?: MiniTrellisManifest,
 ): void {
   const managedTemplates = collectTrellisScriptTemplates();
   for (const tool of tools) {
@@ -299,7 +313,12 @@ function updateManagedManifest(
       managedTemplates.set(relative, content);
     }
   }
-  updateManifestForTemplates(cwd, managedTemplates);
+  updateManifestForTemplates(
+    cwd,
+    managedTemplates,
+    [],
+    tools.includes("antigravity") ? undefined : existingManifest,
+  );
 }
 
 function preparePlatforms(
@@ -326,6 +345,7 @@ async function handleReinit(
   options: InitOptions,
   developerName: string | undefined,
   pythonCmd: string,
+  existingManifest?: MiniTrellisManifest,
 ): Promise<boolean> {
   const TOOLS = getInitToolChoices();
   const configuredPlatforms = getConfiguredPlatforms(cwd);
@@ -449,7 +469,7 @@ async function handleReinit(
 
   // Keep the shared instruction block in sync on an incremental init too.
   // mergeManagedBlockFile preserves everything outside the markers.
-  updateManagedManifest(cwd, platformsToAdd, context);
+  updateManagedManifest(cwd, platformsToAdd, context, existingManifest);
   await createRootFiles(cwd);
   if (platformsToAdd.includes("antigravity")) printAntigravityHint();
   return true;
@@ -482,12 +502,42 @@ export async function init(options: InitOptions): Promise<void> {
   }
 
   const cwd = process.cwd();
-  if (needsTrellisMigration(cwd)) {
+  const realCwd = fs.realpathSync(cwd);
+  const installation = resolveProjectInstallation(realCwd);
+  if (installation.kind === "corrupt") {
+    throw new ManagedAssetConflict(MANIFEST_PATH, installation.detail);
+  }
+  if (installation.kind !== "none" && !samePath(installation.root, realCwd)) {
+    throw new Error(
+      `This directory is inside an existing mini-trellis project at ${installation.root}. Run mini-trellis from ${installation.root} instead of creating a nested installation.`,
+    );
+  }
+  if (
+    needsTrellisMigration(
+      installation.root,
+      installation.agentsBlock,
+      installation.kind === "t3-discussion",
+    )
+  ) {
     throw new Error(
       "Trellis workflow detected; run mini-trellis migrate --dry-run before initializing.",
     );
   }
-  const isFirstInit = !fs.existsSync(path.join(cwd, DIR_NAMES.WORKFLOW));
+  if (options.t3Discussion && installation.kind === "classic") {
+    throw new Error(
+      "This project is already initialized with classic mini-trellis. Run mini-trellis uninstall before initializing --t3-discussion.",
+    );
+  }
+  if (!options.t3Discussion && installation.kind === "t3-discussion") {
+    throw new Error(
+      "This project uses the t3-discussion profile. Run mini-trellis uninstall before running classic mini-trellis init.",
+    );
+  }
+  const existingManifest =
+    installation.kind === "classic" || installation.kind === "t3-discussion"
+      ? installation.manifest
+      : undefined;
+  const isFirstInit = installation.kind === "none";
 
   const banner = figlet.textSync("mini-trellis", { font: "Standard" });
   console.log(chalk.cyan(`\n${banner.trimEnd()}`));
@@ -505,6 +555,19 @@ export async function init(options: InitOptions): Promise<void> {
     console.log(chalk.gray("Mode: Non-interactive (skip existing files)\n"));
   }
   setWriteMode(writeMode);
+
+  if (options.t3Discussion) {
+    const conflictingFlags = getInitToolChoices()
+      .filter((t) => options[t.key as keyof InitOptions])
+      .map((t) => `--${t.key}`);
+    if (conflictingFlags.length > 0) {
+      throw new Error(
+        `--t3-discussion installs a model-agnostic hookless profile and cannot be combined with ${conflictingFlags.join(", ")}.`,
+      );
+    }
+    await initT3Discussion(cwd, existingManifest);
+    return;
+  }
 
   let developerName = options.user;
   if (!developerName) {
@@ -533,6 +596,7 @@ export async function init(options: InitOptions): Promise<void> {
       options,
       developerName,
       pythonCmd,
+      existingManifest,
     );
     if (reinitDone) {
       printRecallHint();
@@ -602,7 +666,7 @@ export async function init(options: InitOptions): Promise<void> {
     }
   }
 
-  updateManagedManifest(cwd, tools, context);
+  updateManagedManifest(cwd, tools, context, existingManifest);
 
   const pythonPlatforms = getPlatformsWithPythonHooks();
   const hasSelectedPythonPlatform = pythonPlatforms.some((id) =>

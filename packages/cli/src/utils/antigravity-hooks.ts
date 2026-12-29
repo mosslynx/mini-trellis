@@ -219,10 +219,14 @@ export function mergeAntigravityHooks(
   return JSON.stringify(hooks, null, 2) + "\n";
 }
 
-export function writeAntigravityHooks(file: string, desired: string): void {
+export function writeAntigravityHooks(
+  file: string,
+  desired: string,
+  existingManifest?: MiniTrellisManifest,
+): void {
   try {
     const cwd = path.dirname(path.dirname(file));
-    const manifest = readManifest(cwd);
+    const manifest = existingManifest ?? readManifest(cwd);
     const existing = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null;
     const merged =
       existing === null

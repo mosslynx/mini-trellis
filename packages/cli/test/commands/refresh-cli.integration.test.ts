@@ -186,12 +186,11 @@ describe.skipIf(process.platform === "win32")("interactive refresh CLI", () => {
     },
   );
 
-  it.each(["missing", "broken", "crlf"])(
+  it.each(["missing", "crlf"])(
     "can refresh after confirmation with a %s manifest/content",
     (condition) => {
       const manifestPath = ".trellis/.mini-trellis-manifest.json";
       if (condition === "missing") fs.unlinkSync(path.join(cwd, manifestPath));
-      else if (condition === "broken") write(manifestPath, "{broken");
       if (condition === "crlf")
         write(hook, read(hook).replaceAll("\n", "\r\n"));
       else write(hook, "# old untracked template\n");
@@ -201,6 +200,15 @@ describe.skipIf(process.platform === "win32")("interactive refresh CLI", () => {
       expect(read(hook)).not.toContain("\r\n");
     },
   );
+
+  it("fails closed without offering overwrite when the manifest is corrupt", () => {
+    write(".trellis/.mini-trellis-manifest.json", "{broken");
+    const before = snapshot();
+    const result = terminal(["refresh"], "Y");
+    expect(result.status).toBe(1);
+    expect(result.output).not.toContain("[y/N]");
+    expect(snapshot()).toEqual(before);
+  });
 
   it.each([{ flags: ["--dry-run"] }, { flags: ["--json"] }])(
     "does not ask or overwrite with $flags",
@@ -276,7 +284,6 @@ describe.skipIf(process.platform === "win32")(
       { condition: "edited hook", answer: "Y" },
       { condition: "edited hook", answer: "N" },
       { condition: "missing manifest", answer: "Y" },
-      { condition: "broken manifest", answer: "Y" },
       { condition: "already current", answer: "Y" },
     ])(
       "runs the new CLI for $condition with $answer",
@@ -284,8 +291,6 @@ describe.skipIf(process.platform === "win32")(
         if (condition !== "already current") write(hook, "# local edit\n");
         if (condition === "missing manifest")
           fs.unlinkSync(path.join(cwd, ".trellis/.mini-trellis-manifest.json"));
-        if (condition === "broken manifest")
-          write(".trellis/.mini-trellis-manifest.json", "{broken");
         write(".trellis/research/callback.md", "confirmed knowledge\n");
         const hooks = JSON.parse(read(".codex/hooks.json"));
         hooks.userSetting = "keep";

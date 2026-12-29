@@ -162,16 +162,93 @@ describe("upgrade command", () => {
     );
   });
 
-  it("does not initialize a plain directory or legacy Trellis project", async () => {
-    fs.mkdirSync(path.join(cwd, ".trellis"));
+  it("stops before handing damaged instructions to an older CLI", async () => {
+    installedProject();
+    fs.writeFileSync(
+      path.join(cwd, "AGENTS.md"),
+      "<!-- TRELLIS:START -->\nKeep my rules.\n<!-- TRELLIS:START -->\n<!-- TRELLIS:END -->",
+    );
+    const runner = vi.fn();
+    await expect(upgrade({ tag: "0.4.7" }, runner)).rejects.toThrow(
+      /AGENTS\.md.*marker/i,
+    );
+    expect(runner).not.toHaveBeenCalled();
+  });
+
+  it("skips auto-refresh for a t3-discussion project when target CLI lacks --t3-discussion", async () => {
+    fs.mkdirSync(path.join(cwd, ".trellis"), { recursive: true });
+    fs.writeFileSync(
+      path.join(cwd, ".trellis/.mini-trellis-manifest.json"),
+      JSON.stringify({ version: 1, profile: "t3-discussion", files: {} }),
+    );
+    const globalRoot = path.join(cwd, "global");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const runner = vi.fn((_command, args) => {
+      if (args[0] === "root" || args[3] === "npm root -g") {
+        return { status: 0, signal: null, stdout: globalRoot };
+      }
+      if (args[1] === "init" && args[2] === "--help") {
+        return { status: 0, signal: null, stdout: "Usage: mini-trellis init [options]" };
+      }
+      return { status: 0, signal: null };
+    });
+
+    await upgrade({ tag: "latest" }, runner);
+
+    expect(runner).toHaveBeenCalledTimes(3);
+    expect(runner).not.toHaveBeenCalledWith(
+      process.execPath,
+      [expect.any(String), "refresh"],
+      expect.anything(),
+    );
+    expect(warn.mock.calls.flat().join("\n")).toContain(
+      "does not support the t3-discussion profile",
+    );
+  });
+
+  it("runs auto-refresh for a t3-discussion project when target CLI supports --t3-discussion", async () => {
+    fs.mkdirSync(path.join(cwd, ".trellis"), { recursive: true });
+    fs.writeFileSync(
+      path.join(cwd, ".trellis/.mini-trellis-manifest.json"),
+      JSON.stringify({ version: 1, profile: "t3-discussion", files: {} }),
+    );
+    const globalRoot = path.join(cwd, "global");
+    const runner = vi.fn((_command, args) => {
+      if (args[0] === "root" || args[3] === "npm root -g") {
+        return { status: 0, signal: null, stdout: globalRoot };
+      }
+      if (args[1] === "init" && args[2] === "--help") {
+        return {
+          status: 0,
+          signal: null,
+          stdout: "Usage: mini-trellis init\n  --t3-discussion  T3 profile\n",
+        };
+      }
+      return { status: 0, signal: null };
+    });
+
+    await upgrade({ tag: "latest" }, runner);
+
+    expect(runner).toHaveBeenLastCalledWith(
+      process.execPath,
+      [path.join(globalRoot, "mini-trellis", "bin", "mini-trellis.js"), "refresh"],
+      { stdio: "inherit", shell: false, cwd },
+    );
+  });
+
+  it("does not initialize a plain directory or legacy Trellis project (even with add_session.py)", async () => {
+    fs.mkdirSync(path.join(cwd, ".trellis", "scripts"), { recursive: true });
+    fs.writeFileSync(
+      path.join(cwd, ".trellis", "scripts", "add_session.py"),
+      "# legacy\n",
+    );
     fs.writeFileSync(
       path.join(cwd, "AGENTS.md"),
       "<!-- TRELLIS:START -->\n# Trellis\n<!-- TRELLIS:END -->",
     );
     const runner = vi.fn(() => ({ status: 0, signal: null }));
-    await upgrade({tag: "latest"}, runner);
+    await upgrade({ tag: "latest" }, runner);
     expect(runner).toHaveBeenCalledTimes(1);
-    expect(fs.readdirSync(path.join(cwd, ".trellis"))).toEqual([]);
   });
 
   it("keeps dry-run read-only for installed projects", async () => {

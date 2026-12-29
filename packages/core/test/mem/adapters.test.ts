@@ -208,6 +208,27 @@ describe("claudeListSessions / claudeExtractDialogue", () => {
     expect(found?.created).toBe("2026-04-15T10:00:00Z");
   });
 
+  it("resolves project scope after a long sequence of file snapshots", () => {
+    const snapshots = Array.from({ length: 220 }, () => ({
+      type: "file-history-snapshot",
+    }));
+    writeJsonl(sessionFile, [
+      ...snapshots,
+      {
+        type: "user",
+        cwd: projectCwd,
+        message: { role: "user", content: "Late project evidence" },
+      },
+    ]);
+    writeJsonl(nodePath.join(projectDir, "other.jsonl"), [
+      ...snapshots,
+      { type: "user", cwd: "/tmp/another-project" },
+    ]);
+    const sessions = claudeListSessions(mkFilter({ cwd: projectCwd }));
+    expect(sessions.map((s) => s.id)).toEqual([sessionId]);
+    expect(claudeSearch(sessions[0], "evidence").count).toBe(1);
+  });
+
   it("merges sessions-index.json metadata (title, cwd, created)", () => {
     writeJsonl(sessionFile, [
       { type: "user", message: { role: "user", content: "hi" } },

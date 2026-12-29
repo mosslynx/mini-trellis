@@ -13,6 +13,11 @@ import * as path from "node:path";
 export const HOME = os.homedir();
 export const CLAUDE_PROJECTS = path.join(HOME, ".claude", "projects");
 export const CODEX_SESSIONS = path.join(HOME, ".codex", "sessions");
+export const CODEX_ARCHIVED_SESSIONS = path.join(
+  HOME,
+  ".codex",
+  "archived_sessions",
+);
 /**
  * OpenCode's data root: `$XDG_DATA_HOME/opencode`, falling back to
  * `~/.local/share/opencode`.
@@ -101,6 +106,13 @@ export const PI_SESSIONS = expandHome(
   process.env.PI_CODING_AGENT_SESSION_DIR ??
     path.join(PI_AGENT_DIR, "sessions"),
 );
+export const OMP_AGENT_DIR = expandHome(
+  process.env.OMP_CODING_AGENT_DIR ?? path.join(HOME, ".omp", "agent"),
+);
+export const OMP_SESSIONS = expandHome(
+  process.env.OMP_CODING_AGENT_SESSION_DIR ??
+    path.join(OMP_AGENT_DIR, "sessions"),
+);
 
 function readPiSettingsSessionDir(settingsFile: string): string | undefined {
   try {
@@ -142,6 +154,46 @@ export function piSessionRoots(cwd?: string): string[] {
   if (cwd) {
     const projectSettingsDir = readPiSettingsSessionDir(
       path.join(path.resolve(cwd), ".pi", "settings.json"),
+    );
+    if (projectSettingsDir) roots.push(projectSettingsDir);
+  }
+
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const root of roots) {
+    const normalized = path.resolve(root);
+    if (seen.has(normalized)) continue;
+    seen.add(normalized);
+    out.push(root);
+  }
+  return out;
+}
+
+/** OMP encodes home-relative cwds as `-` (home) or `-<rel>` (inside home),
+ * and external cwds as `--<resolved-with-separators-and-colons-as-dashes>--`. */
+export function ompProjectDirFromCwd(cwd: string): string {
+  const resolvedCwd = path.resolve(cwd);
+  const resolvedHome = path.resolve(HOME);
+  const rel = path.relative(resolvedHome, resolvedCwd);
+  const safePath =
+    rel === ""
+      ? "-"
+      : !rel.startsWith("..") && !path.isAbsolute(rel)
+        ? `-${rel.replace(/[/\\:]/g, "-")}`
+        : `--${resolvedCwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
+  return path.join(path.join(OMP_AGENT_DIR, "sessions"), safePath);
+}
+
+/** Discover OMP session roots visible from the current process and project. */
+export function ompSessionRoots(cwd?: string): string[] {
+  const roots = [path.join(OMP_AGENT_DIR, "sessions"), OMP_SESSIONS];
+  const globalSettingsDir = readPiSettingsSessionDir(
+    path.join(OMP_AGENT_DIR, "settings.json"),
+  );
+  if (globalSettingsDir) roots.push(globalSettingsDir);
+  if (cwd) {
+    const projectSettingsDir = readPiSettingsSessionDir(
+      path.join(path.resolve(cwd), ".omp", "settings.json"),
     );
     if (projectSettingsDir) roots.push(projectSettingsDir);
   }

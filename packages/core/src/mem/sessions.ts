@@ -4,10 +4,15 @@
  * `searchMemSessions`, and `extractMemDialogue` entry points.
  */
 
-import { sessionInProject } from "./filter.js";
+import { sameProjectFamily, sessionInProject } from "./filter.js";
 import { MEM_PLATFORMS } from "./platforms.js";
 import { buildBrainstormWindows } from "./phase.js";
-import { relevanceScore, searchInDialogue } from "./search.js";
+import {
+  grepTokens,
+  matchesGrepTokens,
+  relevanceScore,
+  searchInDialogue,
+} from "./search.js";
 import {
   MEM_SOURCE_KINDS,
   type DialogueTurn,
@@ -27,9 +32,32 @@ import {
   type TaskPyEvent,
 } from "./types.js";
 
-/** Internal wide limit — `limit` only caps display; search recall and session
- * lookup must scan everything. */
-export const WIDE_LIMIT = 1_000_000;
+export function dedupeFileWarnings(warnings: readonly MemWarning[]): MemWarning[] {
+  const reported = new Set<string>();
+  return warnings.filter((warning) => {
+    if (
+      warning.kind !== "history-gap" &&
+      warning.code !== "session-history-unreadable"
+    )
+      return true;
+    const key = JSON.stringify([warning.code, warning.kind, warning.message]);
+    if (reported.has(key)) return false;
+    reported.add(key);
+    return true;
+  });
+}
+
+export function sessionFileUnreadable(
+  warnings: readonly MemWarning[],
+  id: string,
+): boolean {
+  const prefix = `cannot read session ${id} (`;
+  return warnings.some(
+    (warning) =>
+      warning.code === "session-history-unreadable" &&
+      warning.message.startsWith(prefix),
+  );
+}
 
 /** Thrown by `readMemContext` / `extractMemDialogue` when the requested
  * session id cannot be resolved. */
@@ -37,7 +65,11 @@ export class MemSessionNotFoundError extends Error {
   readonly sessionId: string;
   readonly warnings: MemWarning[];
   constructor(sessionId: string, warnings: MemWarning[] = []) {
-    super(`mem session not found: ${sessionId}`);
+    super(
+      sessionFileUnreadable(warnings, sessionId)
+        ? `mem session unreadable: ${sessionId}`
+        : `mem session not found: ${sessionId}`,
+    );
     this.name = "MemSessionNotFoundError";
     this.sessionId = sessionId;
     this.warnings = warnings;
@@ -59,20 +91,29 @@ function inPlatformScope(f: MemFilter, kind: MemSourceKind): boolean {
   return f.platform === "all" || f.platform === kind;
 }
 
-/** Fan out to every in-scope platform, merge by recency, cap at `f.limit`. */
+/** Search, ID lookup and project summaries need the full set. Apply display
+ * limits only after the caller has selected its results. */
 export function listAll(
   f: MemFilter,
   warnings: MemWarning[] = [],
+  mode: "list" | "lookup" = "list",
 ): MemSessionInfo[] {
   const all: MemSessionInfo[] = [];
   for (const kind of MEM_SOURCE_KINDS) {
     if (!inPlatformScope(f, kind)) continue;
-    all.push(...MEM_PLATFORMS[kind].list(f, warnings));
+    // ID lookup scans outside the derived project directory to cover nested
+    // workspaces while preserving `f.cwd` as `discoveryCwd` for project-local
+    // sessionDir configs. Codex must filter before choosing one copy of each ID.
+    const scope =
+      mode === "lookup" && kind !== "codex" ? { ...f, cwd: undefined } : f;
+    for (const session of MEM_PLATFORMS[kind].list(scope, warnings, f.cwd)) {
+      all.push(session);
+    }
   }
   all.sort((a, b) =>
     (b.updated ?? b.created ?? "").localeCompare(a.updated ?? a.created ?? ""),
   );
-  return all.slice(0, f.limit);
+  return all;
 }
 
 function extractDialogue(
@@ -118,33 +159,44 @@ export function sessionKey(s: MemSessionInfo, id = s.id): string {
   return `${s.platform}:${id}`;
 }
 
-/** Build a parent → descendants index (transitively flattened) for sub-agent chains. */
+/** Build a parent → descendants index (transitively flattened) for sub-agent chains.
+ * Non-Antigravity descendants must belong to the root's project/worktree family
+ * so colliding session IDs across unrelated projects never cross-merge. */
 function buildChildIndex(
   sessions: readonly MemSessionInfo[],
-): Map<string, MemSessionInfo[]> {
-  const directChildren = new Map<string, MemSessionInfo[]>();
+): Map<MemSessionInfo, MemSessionInfo[]> {
+  const byParentKey = new Map<string, MemSessionInfo[]>();
   for (const s of sessions) {
     if (!s.parent_id) continue;
     const parent = sessionKey(s, s.parent_id);
-    const list = directChildren.get(parent) ?? [];
+    const list = byParentKey.get(parent) ?? [];
     list.push(s);
-    directChildren.set(parent, list);
+    byParentKey.set(parent, list);
   }
-  const out = new Map<string, MemSessionInfo[]>();
-  for (const [pid] of directChildren) {
-    const stack = [...(directChildren.get(pid) ?? [])];
+  const out = new Map<MemSessionInfo, MemSessionInfo[]>();
+  if (byParentKey.size === 0) return out;
+
+  const sameFamily = (child: MemSessionInfo, root: MemSessionInfo): boolean =>
+    root.platform === "antigravity" || sameProjectFamily(child, root);
+
+  for (const root of sessions) {
+    const direct = byParentKey
+      .get(sessionKey(root))
+      ?.filter((c) => sameFamily(c, root));
+    if (!direct?.length) continue;
+    const stack = [...direct];
     const flat: MemSessionInfo[] = [];
-    const visited = new Set([pid]);
+    const visited = new Set<MemSessionInfo>([root]);
     while (stack.length) {
       const cur = stack.pop();
-      if (cur === undefined) break;
-      const key = sessionKey(cur);
-      if (visited.has(key)) continue;
-      visited.add(key);
+      if (!cur || visited.has(cur)) continue;
+      visited.add(cur);
       flat.push(cur);
-      for (const c of directChildren.get(key) ?? []) stack.push(c);
+      for (const c of byParentKey.get(sessionKey(cur)) ?? []) {
+        if (sameFamily(c, root)) stack.push(c);
+      }
     }
-    out.set(pid, flat);
+    if (flat.length > 0) out.set(root, flat);
   }
   return out;
 }
@@ -152,10 +204,10 @@ function buildChildIndex(
 function searchSessionWithChildren(
   s: MemSessionInfo,
   kw: string,
-  childIndex: Map<string, MemSessionInfo[]>,
+  childIndex: Map<MemSessionInfo, MemSessionInfo[]>,
   warnings: MemWarning[],
 ): SearchHit {
-  const children = childIndex.get(sessionKey(s)) ?? [];
+  const children = childIndex.get(s) ?? [];
   if (children.length === 0) return searchSession(s, kw, warnings);
   const merged: DialogueTurn[] = [...extractDialogue(s, warnings)];
   for (const c of children) merged.push(...extractDialogue(c, warnings));
@@ -168,18 +220,18 @@ function searchSessionWithChildren(
  * matches a session in another project. With no project scope only an exact
  * id matches, and more than one exact id in scope is left unresolved.
  */
-export function findSessionById(
+export function findSessionWithPool(
   id: string,
   f: MemFilter,
   warnings: MemWarning[] = [],
-): MemSessionInfo | undefined {
+): { session?: MemSessionInfo; pool: MemSessionInfo[] } {
   const needle = id.trim();
-  if (!needle) return undefined;
-  const all = listAll({ ...f, cwd: undefined, limit: WIDE_LIMIT }, warnings);
+  if (!needle) return { pool: [] };
+  const all = listAll(f, warnings, "lookup");
   const exact = all.filter(
     (s) => s.id === needle && sessionInProject(s, f.cwd),
   );
-  if (exact.length === 1) return exact[0];
+  if (exact.length === 1) return { session: exact[0], pool: all };
   if (exact.length > 1) {
     warnings.push({
       code: "ambiguous-session-id",
@@ -187,14 +239,14 @@ export function findSessionById(
         `session id "${needle}" matches ${exact.length} sessions in this ` +
         "scope; pass the platform and use the full id.",
     });
-    return undefined;
+    return { pool: all };
   }
-  if (!f.cwd) return undefined;
+  if (!f.cwd) return { pool: all };
 
   const prefixed = all.filter(
     (s) => s.id.startsWith(needle) && sessionInProject(s, f.cwd),
   );
-  if (prefixed.length === 1) return prefixed[0];
+  if (prefixed.length === 1) return { session: prefixed[0], pool: all };
   if (prefixed.length > 1) {
     warnings.push({
       code: "ambiguous-session-prefix",
@@ -203,7 +255,15 @@ export function findSessionById(
         "in this project; use the full id.",
     });
   }
-  return undefined;
+  return { pool: all };
+}
+
+export function findSessionById(
+  id: string,
+  f: MemFilter,
+  warnings: MemWarning[] = [],
+): MemSessionInfo | undefined {
+  return findSessionWithPool(id, f, warnings).session;
 }
 
 interface PhaseSlice {
@@ -302,9 +362,10 @@ export function listMemSessions(
   options?: ListMemSessionsOptions,
 ): MemSessionInfo[] {
   const warnings: MemWarning[] = [];
-  const sessions = listAll(resolveFilter(options?.filter), warnings);
+  const filter = resolveFilter(options?.filter);
+  const sessions = listAll(filter, warnings);
   for (const warning of warnings) options?.onWarning?.(warning);
-  return sessions;
+  return sessions.slice(0, filter.limit);
 }
 
 /** Multi-token AND grep over cleaned dialogue across all matching sessions,
@@ -318,9 +379,10 @@ export function searchMemSessions(
   const includeChildren = options.includeChildren === true;
   const warnings: MemWarning[] = [];
 
-  const candidates = listAll({ ...f, limit: WIDE_LIMIT }, warnings);
+  const candidates = listAll(f, warnings);
+  const candidateSet = new Set(candidates);
   const candidateIds = new Set(candidates.map((s) => sessionKey(s)));
-  const childIndex = new Map<string, MemSessionInfo[]>();
+  const childIndex = new Map<MemSessionInfo, MemSessionInfo[]>();
   if (includeChildren) {
     // Only fetch full Antigravity ancestry when a candidate's parent sits in
     // another workspace, preserving cwd-scoped discovery (e.g. Pi) and warnings.
@@ -336,7 +398,7 @@ export function searchMemSessions(
     ) {
       const seen = new Set(candidateIds);
       const agAll = listAll(
-        { ...f, cwd: undefined, platform: "antigravity", limit: WIDE_LIMIT },
+        { ...f, cwd: undefined, platform: "antigravity" },
         [],
       );
       graphNodes = [...candidates];
@@ -350,33 +412,31 @@ export function searchMemSessions(
     }
     const rawChildIndex = buildChildIndex(graphNodes);
     for (const s of candidates) {
-      const key = sessionKey(s);
-      const scoped = (rawChildIndex.get(key) ?? []).filter((c) =>
-        candidateIds.has(sessionKey(c)),
+      const scoped = (rawChildIndex.get(s) ?? []).filter((c) =>
+        candidateSet.has(c),
       );
-      if (scoped.length > 0) childIndex.set(key, scoped);
+      if (scoped.length > 0) childIndex.set(s, scoped);
     }
   }
-  const absorbed = new Set<string>();
+  const absorbed = new Set<MemSessionInfo>();
   if (includeChildren) {
-    const descendantSets = new Map<string, Set<string>>();
-    for (const [key, kids] of childIndex) {
-      descendantSets.set(key, new Set(kids.map((c) => sessionKey(c))));
+    const descendantSets = new Map<MemSessionInfo, Set<MemSessionInfo>>();
+    for (const [session, kids] of childIndex) {
+      descendantSets.set(session, new Set(kids));
     }
     // Pass 1: absorb strict descendants (reachable from an ancestor not in a cycle with them).
-    for (const [parentKey, descKeys] of descendantSets) {
-      for (const descKey of descKeys) {
-        if (!descendantSets.get(descKey)?.has(parentKey)) {
-          absorbed.add(descKey);
+    for (const [parent, descSet] of descendantSets) {
+      for (const desc of descSet) {
+        if (!descendantSets.get(desc)?.has(parent)) {
+          absorbed.add(desc);
         }
       }
     }
     // Pass 2: for any top-level cycle (e.g. A <-> B), keep the first root and absorb its peers.
     for (const s of candidates) {
-      const key = sessionKey(s);
-      if (absorbed.has(key)) continue;
-      for (const kid of childIndex.get(key) ?? []) {
-        absorbed.add(sessionKey(kid));
+      if (absorbed.has(s)) continue;
+      for (const kid of childIndex.get(s) ?? []) {
+        absorbed.add(kid);
       }
     }
   }
@@ -385,7 +445,7 @@ export function searchMemSessions(
   const releases = prepareSqliteStores(candidates, warnings);
   try {
     for (const s of candidates) {
-      if (absorbed.has(sessionKey(s))) continue;
+      if (absorbed.has(s)) continue;
       const hit = includeChildren
         ? searchSessionWithChildren(s, kw, childIndex, warnings)
         : searchSession(s, kw, warnings);
@@ -394,7 +454,7 @@ export function searchMemSessions(
         session: s,
         hit,
         score: relevanceScore(hit),
-        descendantsMerged: childIndex.get(sessionKey(s))?.length ?? 0,
+        descendantsMerged: childIndex.get(s)?.length ?? 0,
       });
     }
   } finally {
@@ -427,10 +487,13 @@ export function extractMemDialogue(
   if (!s) throw new MemSessionNotFoundError(options.sessionId, warnings);
 
   const slice = sliceMemPhase(s, phase, warnings);
-  const grepLc =
-    typeof options.grep === "string" ? options.grep.toLowerCase() : undefined;
+  const tokens = grepTokens(options.grep);
   const filterTurns = (turns: DialogueTurn[]): DialogueTurn[] =>
-    grepLc ? turns.filter((t) => t.text.toLowerCase().includes(grepLc)) : turns;
+    tokens.length
+      ? turns.filter(
+          (t) => t.kind !== "marker" && matchesGrepTokens(t.text, tokens),
+        )
+      : turns;
 
   const groups = slice.groups.map((g) => ({
     label: g.label,

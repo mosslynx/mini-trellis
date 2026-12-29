@@ -6,7 +6,11 @@
 import fs from "node:fs";
 import path from "node:path";
 
-import { type MiniTrellisManifest, readManifest } from "./managed-manifest.js";
+import {
+  MANIFEST_PATH,
+  type MiniTrellisManifest,
+  readManifest,
+} from "./managed-manifest.js";
 import { DIR_NAMES, FILE_NAMES } from "../constants/paths.js";
 import { scrubKiroHooks } from "./kiro-hooks.js";
 import { scrubZCodeConfig } from "./zcode-config.js";
@@ -61,11 +65,13 @@ export interface ManagedRemovalPlan {
   deletions: PlannedDeletion[];
   modifications: PlannedModification[];
   removeTrellisDir: boolean;
+  managedEmptyDirs?: readonly string[];
   allPosixPaths: string[];
 }
 
 export interface BuildManagedRemovalPlanOptions {
   strictPaths?: boolean;
+  manifest?: MiniTrellisManifest;
 }
 
 export function buildStructuredFileSpecs(
@@ -143,28 +149,54 @@ export function buildStructuredFileSpecs(
   return new Map(specs.map((spec) => [spec.posixPath, spec]));
 }
 
+const MANAGED_DIR_SET = new Set<string>(ALL_MANAGED_DIRS);
+
+function computeManagedEmptyDirs(
+  deletions: readonly PlannedDeletion[],
+): string[] {
+  const dirs = new Set<string>();
+  for (const deletion of deletions) {
+    if (deletion.missing) continue;
+    let current = path.posix.dirname(deletion.posixPath);
+    let insideManaged = false;
+    while (current !== "." && current.length > 0) {
+      if (MANAGED_DIR_SET.has(current)) insideManaged = true;
+      if (insideManaged && current !== DIR_NAMES.WORKFLOW) {
+        dirs.add(current);
+      }
+      const parent = path.posix.dirname(current);
+      if (parent === current) break;
+      current = parent;
+    }
+  }
+  return [...dirs];
+}
+
 export function buildManagedRemovalPlan(
   cwd: string,
   hashes: Record<string, string>,
   options: BuildManagedRemovalPlanOptions = {},
 ): ManagedRemovalPlan {
-  const structured = buildStructuredFileSpecs(readManifest(cwd));
+  const canonicalCwd = fs.realpathSync(cwd);
+  const structured = buildStructuredFileSpecs(
+    "manifest" in options ? options.manifest : readManifest(canonicalCwd),
+  );
   const allPosixPaths = Object.keys(hashes);
   const deletions: PlannedDeletion[] = [];
   const modifications: PlannedModification[] = [];
 
   for (const posixPath of allPosixPaths) {
-    const absPath = options.strictPaths
-      ? assertSafeManagedPath(cwd, posixPath)
-      : path.join(cwd, ...posixPath.split("/"));
-    const stat = options.strictPaths ? lstatIfPresent(absPath) : null;
+    const absPath = assertSafeManagedPath(canonicalCwd, posixPath, {
+      followLeaf: true,
+    });
+    const stat = lstatIfPresent(absPath);
     const spec = structured.get(posixPath);
 
     if (!spec) {
       deletions.push({
         posixPath,
         absPath,
-        missing: options.strictPaths ? stat === null : !fs.existsSync(absPath),
+        missing: stat === null,
       });
       continue;
     }
@@ -174,7 +206,7 @@ export function buildManagedRemovalPlan(
         deletions.push({ posixPath, absPath, missing: stat === null });
         continue;
       }
-    } else if (!fs.existsSync(absPath)) {
+    } else if (!stat) {
       deletions.push({ posixPath, absPath, missing: true });
       continue;
     }
@@ -204,6 +236,7 @@ export function buildManagedRemovalPlan(
     deletions,
     modifications,
     removeTrellisDir: true,
+    managedEmptyDirs: computeManagedEmptyDirs(deletions),
     allPosixPaths,
   };
 }
@@ -221,48 +254,86 @@ export function executeManagedRemovalPlan(
   }
 
   const deletedDirCandidates = new Set<string>();
-  for (const deletion of plan.deletions) {
+  const orderedDeletions = [
+    ...plan.deletions.filter((d) => d.posixPath !== MANIFEST_PATH),
+    ...plan.deletions.filter((d) => d.posixPath === MANIFEST_PATH),
+  ];
+  for (const deletion of orderedDeletions) {
     if (deletion.missing) continue;
     try {
       fs.unlinkSync(deletion.absPath);
       deletedFiles += 1;
       deletedDirCandidates.add(path.posix.dirname(deletion.posixPath));
-    } catch {
-      // best-effort unlink
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw new Error(
+        `Failed to remove managed file ${deletion.posixPath}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
     }
   }
 
   let deletedDirs = 0;
+  const canonicalCwd = fs.realpathSync(cwd);
+  const trellisDir = path.join(canonicalCwd, DIR_NAMES.WORKFLOW);
   if (plan.removeTrellisDir) {
-    const trellisDir = path.join(cwd, DIR_NAMES.WORKFLOW);
     if (lstatIfPresent(trellisDir)) {
       fs.rmSync(trellisDir, { recursive: true, force: true });
+      deletedDirs += 1;
+    }
+  } else {
+    const trellisStat = lstatIfPresent(trellisDir);
+    if (
+      trellisStat &&
+      !trellisStat.isSymbolicLink() &&
+      trellisStat.isDirectory() &&
+      fs.readdirSync(trellisDir).length === 0
+    ) {
+      fs.rmdirSync(trellisDir);
       deletedDirs += 1;
     }
   }
 
   for (const dirPosix of deletedDirCandidates) {
     if (dirPosix === "." || dirPosix === "") continue;
-    cleanupEmptyDirs(cwd, dirPosix);
+    cleanupEmptyDirs(canonicalCwd, dirPosix);
   }
 
-  const sortedManagedDirs = [...ALL_MANAGED_DIRS]
+  const sortedManagedDirs = [
+    ...(plan.managedEmptyDirs ?? computeManagedEmptyDirs(plan.deletions)),
+  ]
     .filter((dir) => dir !== DIR_NAMES.WORKFLOW)
     .sort((left, right) => right.split("/").length - left.split("/").length);
   for (const managedDir of sortedManagedDirs) {
-    const abs = path.join(cwd, ...managedDir.split("/"));
-    if (!fs.existsSync(abs)) continue;
+    let abs: string;
     try {
-      const stat = fs.statSync(abs);
-      if (!stat.isDirectory()) continue;
+      abs = assertSafeManagedPath(canonicalCwd, managedDir);
+    } catch {
+      continue;
+    }
+    const stat = lstatIfPresent(abs);
+    if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) continue;
+    try {
       if (fs.readdirSync(abs).length !== 0) continue;
       fs.rmdirSync(abs);
       deletedDirs += 1;
 
       let parentPosix = path.posix.dirname(managedDir);
       while (parentPosix !== "." && parentPosix.length > 0) {
-        const parentAbs = path.join(cwd, ...parentPosix.split("/"));
-        if (!fs.existsSync(parentAbs)) break;
+        let parentAbs: string;
+        try {
+          parentAbs = assertSafeManagedPath(canonicalCwd, parentPosix);
+        } catch {
+          break;
+        }
+        const parentStat = lstatIfPresent(parentAbs);
+        if (
+          !parentStat ||
+          parentStat.isSymbolicLink() ||
+          !parentStat.isDirectory()
+        )
+          break;
         if (fs.readdirSync(parentAbs).length !== 0) break;
         fs.rmdirSync(parentAbs);
         deletedDirs += 1;

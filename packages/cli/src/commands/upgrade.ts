@@ -4,6 +4,8 @@ import path from "node:path";
 import chalk from "chalk";
 import { PACKAGE_NAME, VERSION } from "../constants/version.js";
 import { MANIFEST_PATH } from "../utils/managed-manifest.js";
+import { ManagedAssetConflict } from "../utils/managed-path-safety.js";
+import { resolveProjectInstallation } from "../utils/managed-paths.js";
 
 export interface UpgradeOptions {
   tag?: string;
@@ -116,26 +118,29 @@ function troubleshooting(plan: UpgradeCommandPlan): string {
   ].join("\n");
 }
 
-function hasProjectInstallation(cwd: string): boolean {
-  if (fs.existsSync(path.join(cwd, MANIFEST_PATH))) return true;
-  // Installs from before the ownership manifest still carry this managed block.
-  try {
-    const agents = fs.readFileSync(path.join(cwd, "AGENTS.md"), "utf8");
-    const block = agents
-      .split("<!-- TRELLIS:START -->")[1]
-      ?.split("<!-- TRELLIS:END -->")[0];
-    return (
-      !!block &&
-      /^# mini-trellis\r?$/m.test(block) &&
-      block.includes("Managed by mini-trellis.") &&
-      fs.existsSync(path.join(cwd, ".trellis/scripts/add_session.py"))
-    );
-  } catch {
-    return false;
+function resolveUpgradeTarget(
+  cwd: string,
+): { root: string; kind: "classic" | "t3-discussion" } | null {
+  const install = resolveProjectInstallation(cwd);
+  if (install.kind === "corrupt") {
+    throw new ManagedAssetConflict(MANIFEST_PATH, install.detail);
   }
+  if (install.kind === "none" || install.kind === "legacy") return null;
+  if (
+    install.kind === "classic" &&
+    !install.manifest &&
+    !fs.existsSync(path.join(install.root, ".trellis/scripts/add_session.py"))
+  ) {
+    return null;
+  }
+  return { root: install.root, kind: install.kind };
 }
 
-function refreshUpgradedProject(cwd: string, runner: SpawnRunner): void {
+function refreshUpgradedProject(
+  cwd: string,
+  runner: SpawnRunner,
+  installKind: "classic" | "t3-discussion",
+): void {
   const recovery =
     "CLI upgraded, but project refresh did not complete. Run mini-trellis refresh to continue.";
   // Resolve npm's installed package, not the old executable or a project-local
@@ -157,6 +162,28 @@ function refreshUpgradedProject(cwd: string, runner: SpawnRunner): void {
   )
     throw new Error(`${recovery} Could not resolve npm root -g.`);
   const entry = path.join(globalRoot, PACKAGE_NAME, "bin/mini-trellis.js");
+  if (installKind === "t3-discussion") {
+    const probe = runner(process.execPath, [entry, "init", "--help"], {
+      stdio: ["ignore", "pipe", "inherit"],
+      shell: false,
+      encoding: "utf8",
+      cwd,
+    });
+    const helpText = probe.stdout?.toString() ?? "";
+    if (
+      probe.error ||
+      probe.signal ||
+      probe.status !== 0 ||
+      !helpText.includes("--t3-discussion")
+    ) {
+      console.warn(
+        chalk.yellow(
+          "Upgraded CLI does not support the t3-discussion profile; skipped project refresh. Run mini-trellis refresh after upgrading to a release with --t3-discussion support.",
+        ),
+      );
+      return;
+    }
+  }
   const result = runner(process.execPath, [entry, "refresh"], {
     stdio: "inherit",
     shell: false,
@@ -179,11 +206,11 @@ export async function upgrade(
       "Switching to npm can replace the local CLI and hooks. Local v1 tasks, permissions, session recovery and mem docs may become unavailable.",
     );
   const cwd = process.cwd();
-  const refreshProject = hasProjectInstallation(cwd);
+  const target = resolveUpgradeTarget(cwd);
 
   console.log(chalk.cyan(`Upgrading mini-trellis CLI to ${plan.target}`));
   console.log(chalk.gray(`Run: ${plan.displayCommand}`));
-  if (refreshProject)
+  if (target)
     console.log(
       chalk.gray("Then: refresh the current project using the upgraded CLI"),
     );
@@ -216,7 +243,7 @@ export async function upgrade(
   }
 
   console.log(chalk.green("\n✓ mini-trellis CLI upgrade completed"));
-  if (refreshProject) refreshUpgradedProject(cwd, runner);
+  if (target) refreshUpgradedProject(target.root, runner, target.kind);
   console.log(chalk.gray("Run: mini-trellis --version"));
   console.log(chalk.gray(`Run: ${plan.binaryCheckCommand}`));
 }

@@ -30,6 +30,7 @@ import {
 } from "./adapters/opencode.js";
 import {
   collectPiTurnsAndEvents,
+  ompListSessions,
   piExtractDialogue,
   piListSessions,
   piSearch,
@@ -50,7 +51,11 @@ export interface MemTurnsAndEvents {
 }
 
 export interface MemPlatformAdapter {
-  list: (f: MemFilter, warnings: MemWarning[]) => MemSessionInfo[];
+  list: (
+    f: MemFilter,
+    warnings: MemWarning[],
+    discoveryCwd?: string,
+  ) => MemSessionInfo[];
   extract: (s: MemSessionInfo, warnings: MemWarning[]) => DialogueTurn[];
   search: (
     s: MemSessionInfo,
@@ -99,7 +104,14 @@ export const MEM_PLATFORMS: Record<MemSourceKind, MemPlatformAdapter> = {
   },
   pi: {
     phaseSupported: true,
-    list: (f) => piListSessions(f),
+    list: (f, _warnings, discoveryCwd) => piListSessions(f, discoveryCwd),
+    extract: (s, warnings) => piExtractDialogue(s, warnings),
+    search: (s, kw, warnings) => piSearch(s, kw, warnings),
+    collect: (s, warnings) => collectPiTurnsAndEvents(s, warnings),
+  },
+  omp: {
+    phaseSupported: true,
+    list: (f, _warnings, discoveryCwd) => ompListSessions(f, discoveryCwd),
     extract: (s, warnings) => piExtractDialogue(s, warnings),
     search: (s, kw, warnings) => piSearch(s, kw, warnings),
     collect: (s, warnings) => collectPiTurnsAndEvents(s, warnings),

@@ -55,19 +55,26 @@ import {
   matchHookInDir,
 } from "../utils/uninstall-scrubbers.js";
 import {
+  readAgentsBlock,
+  resolveProjectInstallation,
   TRELLIS_BLOCK_END,
   TRELLIS_BLOCK_START,
+  type AgentsBlockState,
 } from "../utils/managed-paths.js";
 import { AI_TOOLS, type AITool } from "../types/ai-tools.js";
 import {
   hashContent,
+  isT3DiscussionProfile,
   MANIFEST_PATH,
   updateManifestForTemplates,
 } from "../utils/managed-manifest.js";
 import { collectTrellisScriptTemplates } from "../templates/extract.js";
 import { renderTemplateMap } from "../configurators/shared.js";
 import { parseOpenCodeVersion } from "../utils/opencode-version.js";
-import { assertSafeManagedPath } from "../utils/managed-path-safety.js";
+import {
+  assertSafeManagedPath,
+  ManagedAssetConflict,
+} from "../utils/managed-path-safety.js";
 import {
   scrubZCodeConfig,
   zcodeHookReferencesPaths,
@@ -371,30 +378,42 @@ export function legacyHostPlatforms(cwd: string): AITool[] {
   return [...ids].sort();
 }
 
-function hasLegacyManagedBlock(cwd: string): boolean {
-  const agents = readText(path.join(cwd, FILE_NAMES.AGENTS)) ?? "";
-  const start = agents.indexOf(TRELLIS_BLOCK_START);
-  if (start < 0) return false;
-  const end = agents.indexOf(TRELLIS_BLOCK_END, start);
-  const block = agents.slice(start, end < 0 ? undefined : end);
-  // Both products use these markers. Only mini-trellis's own block is safe
-  // for incremental init (for example, adding Codex after Claude Code).
-  return (
-    end < 0 ||
-    !/^# mini-trellis\r?$/m.test(block) ||
-    !block.includes("Managed by mini-trellis.")
-  );
-}
+const RETIRED_SCRIPT_MODULE_PATHS = new Set(
+  RETIRED_SCRIPT_MODULES.map((name) => `${PATHS.SCRIPTS}/common/${name}`),
+);
 
-export function needsTrellisMigration(cwd: string): boolean {
+export function needsTrellisMigration(
+  cwd: string,
+  agentsBlock: AgentsBlockState = readAgentsBlock(cwd),
+  isT3?: boolean,
+  options: { ignoreRetiredModules?: boolean } = {},
+): boolean {
+  if ((isT3 ?? isT3DiscussionProfile(cwd)) || agentsBlock === "t3-discussion") {
+    return false;
+  }
+  const residue = options.ignoreRetiredModules
+    ? collectTrellisResidue(cwd).filter(
+        (rel) => !RETIRED_SCRIPT_MODULE_PATHS.has(rel),
+      )
+    : collectTrellisResidue(cwd);
   return (
-    collectTrellisResidue(cwd).length > 0 ||
+    residue.length > 0 ||
     legacyHostPlatforms(cwd).length > 0 ||
-    hasLegacyManagedBlock(cwd)
+    agentsBlock === "legacy"
   );
 }
 
 export function buildMigratePlan(cwd: string): MigratePlan {
+  const agentsBlock = readAgentsBlock(cwd);
+  if (isT3DiscussionProfile(cwd) || agentsBlock === "t3-discussion") {
+    return {
+      deletions: [],
+      reconfigure: [],
+      rewrites: [],
+      dropsVersion: false,
+      rewritesAgents: false,
+    };
+  }
   const deletions = collectTrellisResidue(cwd);
   const reconfigure = new Set<AITool>([
     ...platformsToReconfigure(cwd, deletions),
@@ -405,7 +424,7 @@ export function buildMigratePlan(cwd: string): MigratePlan {
   if (
     deletions.length > 0 ||
     reconfigure.size > 0 ||
-    hasLegacyManagedBlock(cwd)
+    agentsBlock === "legacy"
   ) {
     for (const id of getConfiguredPlatforms(cwd)) reconfigure.add(id);
   }
@@ -420,8 +439,7 @@ export function buildMigratePlan(cwd: string): MigratePlan {
       `${PATHS.SCRIPTS}/`,
     ],
     dropsVersion: fs.existsSync(path.join(cwd, DIR_NAMES.WORKFLOW, ".version")),
-    rewritesAgents:
-      agentsHasManagedBlock(cwd) || reconfigure.has("antigravity"),
+    rewritesAgents: agentsBlock !== "absent" || reconfigure.has("antigravity"),
   };
 }
 
@@ -503,18 +521,6 @@ function restoreCodexUserToml(cwd: string, userToml: string): void {
   const current = readText(abs)?.trimEnd() ?? "";
   if (current.includes(extra)) return;
   fs.writeFileSync(abs, current ? `${current}\n\n${extra}\n` : `${extra}\n`);
-}
-
-function agentsHasManagedBlock(cwd: string): boolean {
-  try {
-    const content = fs.readFileSync(path.join(cwd, FILE_NAMES.AGENTS), "utf-8");
-    return (
-      content.includes(TRELLIS_BLOCK_START) &&
-      content.includes(TRELLIS_BLOCK_END)
-    );
-  } catch {
-    return false;
-  }
 }
 
 /**
@@ -700,7 +706,19 @@ export async function migrate(options: MigrateOptions = {}): Promise<void> {
     process.exit(1);
   }
 
-  const cwd = process.cwd();
+  const installation = resolveProjectInstallation(process.cwd());
+  if (installation.kind === "corrupt") {
+    throw new ManagedAssetConflict(MANIFEST_PATH, installation.detail);
+  }
+  if (installation.kind === "t3-discussion") {
+    console.log(
+      chalk.gray(
+        "This project uses the t3-discussion profile — nothing to migrate.",
+      ),
+    );
+    return;
+  }
+  const cwd = installation.root;
   const plan = buildMigratePlan(cwd);
   const converge = buildTasksConvergePlan(cwd);
 
@@ -711,7 +729,7 @@ export async function migrate(options: MigrateOptions = {}): Promise<void> {
     plan.deletions.length === 0 &&
     converge.tasks.length === 0 &&
     plan.reconfigure.length === 0 &&
-    !hasLegacyManagedBlock(cwd)
+    readAgentsBlock(cwd) !== "legacy"
   ) {
     console.log(
       chalk.gray("No Trellis installation detected — nothing to migrate."),

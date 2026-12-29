@@ -2,8 +2,8 @@
  * Local knowledge-lineage marks for Markdown notes.
  *
  * Strict, bounded parsing only — no YAML library and no network. Recognizes
- * `status`, `review_by` and `superseded_by` in YAML
- * front matter or as ATX-heading / bare lines in a short preamble.
+ * `status`, `review_by`, and `superseded_by` in YAML front matter or as
+ * ATX-heading / bare lines in a short preamble.
  *
  * An invalid, missing, escaping, or self `superseded_by` target is not
  * followed. `status: superseded` alone still marks the note. One file parse
@@ -15,11 +15,6 @@ import * as path from "node:path";
 
 import { allowedDocPath } from "./docs.js";
 import type { LineageFault, NoteStatus } from "./types.js";
-
-/** Hard caps so a hostile note cannot force unbounded scanning. */
-const MAX_SCAN_CHARS = 8192;
-const MAX_PREAMBLE_LINES = 40;
-const MAX_PATH_CHARS = 512;
 
 export interface DocLineage {
   /** True when the note is marked superseded by a recognized convention. */
@@ -33,7 +28,7 @@ export interface DocLineage {
   fault?: LineageFault;
 }
 
-interface RawMark {
+export interface RawLineageMark {
   status?: NoteStatus;
   reviewBy?: string;
   statusSuperseded: boolean;
@@ -53,7 +48,7 @@ function sourcePosix(sourceRel: string | undefined): string | undefined {
 /** Unquoted or simply-quoted scalar; reject anything nested or multi-line. */
 function scalar(raw: string): string | undefined {
   const t = raw.trim();
-  if (!t || t.length > MAX_PATH_CHARS) return undefined;
+  if (!t) return undefined;
   if (
     (t.startsWith('"') && t.endsWith('"')) ||
     (t.startsWith("'") && t.endsWith("'"))
@@ -68,8 +63,14 @@ function scalar(raw: string): string | undefined {
 
 const STATUS_RE = /^(#{1,6}\s+)?status:\s*(.+)$/i;
 const SUPERSEDED_BY_RE = /^(#{1,6}\s+)?superseded_by:\s*(.+)$/i;
+const REVIEW_BY_RE = /^review_by:\s*(.+)$/i;
+const DEPRECATED_FLAG_RE = /^deprecated:\s*(.+)$/i;
 
-function applyLine(mark: RawMark, line: string): void {
+function applyLine(
+  mark: RawLineageMark,
+  line: string,
+  state: { deprecatedFlag: boolean },
+): void {
   // Nested keys stay inside their parent. They do not retarget the whole note.
   if (/^\s/.test(line)) return;
   const trimmed = line.trim();
@@ -78,6 +79,8 @@ function applyLine(mark: RawMark, line: string): void {
   if (status) {
     const value = scalar(status[2] ?? "")?.toLowerCase();
     if (value === "superseded") mark.statusSuperseded = true;
+    else if (value === "已废止" || value === "已废弃")
+      mark.status = "deprecated";
     else if (
       value &&
       /^(active|proposed|planned|implemented|deprecated)$/.test(value)
@@ -85,8 +88,17 @@ function applyLine(mark: RawMark, line: string): void {
       mark.status = value as NoteStatus;
     return;
   }
-  const review = /^review_by:\s*(.+)$/i.exec(trimmed);
-  if (review) mark.reviewBy = scalar(review[1] ?? "");
+  const deprecatedFlag = DEPRECATED_FLAG_RE.exec(trimmed);
+  if (deprecatedFlag) {
+    if (scalar(deprecatedFlag[1] ?? "")?.toLowerCase() === "true")
+      state.deprecatedFlag = true;
+    return;
+  }
+  const review = REVIEW_BY_RE.exec(trimmed);
+  if (review) {
+    mark.reviewBy = scalar(review[1] ?? "");
+    return;
+  }
   const by = SUPERSEDED_BY_RE.exec(trimmed);
   if (by) {
     const value = scalar(by[2] ?? "");
@@ -94,48 +106,121 @@ function applyLine(mark: RawMark, line: string): void {
   }
 }
 
-/**
- * Parse a bounded front-matter block or preamble for lineage keys only.
- * Unknown keys and malformed lines are skipped.
- */
-export function parseLineageMarks(text: string): RawMark {
-  const mark: RawMark = { statusSuperseded: false };
-  const slice = text.slice(0, MAX_SCAN_CHARS);
-  const lines = slice.split(/\r?\n/, MAX_PREAMBLE_LINES + 1);
+/** Only a delimited header is metadata. A horizontal rule alone must not
+ * turn later body examples into lineage declarations. */
+export function frontMatterEnd(text: string): number {
+  const start = /^\uFEFF?---[ \t]*\r?\n/.exec(text);
+  if (!start) return 0;
+  const close = /^---[ \t]*\r?$/gm;
+  close.lastIndex = start[0].length;
+  return close.test(text) ? close.lastIndex : 0;
+}
 
-  let i = 0;
-  if (lines[0]?.charCodeAt(0) === 0xfeff) {
-    lines[0] = lines[0].slice(1);
-  }
-  if (lines[0]?.trim() === "---") {
-    i = 1;
-    for (; i < lines.length && i <= MAX_PREAMBLE_LINES; i++) {
-      const line = lines[i] ?? "";
-      if (line.trim() === "---") {
-        i += 1;
-        break;
-      }
-      applyLine(mark, line);
+/** Scan complete lines in the preamble. Stop at the
+ * first ordinary body line, including after a front-matter block. */
+export function parseLineageMarks(text: string): RawLineageMark {
+  const mark: RawLineageMark = { statusSuperseded: false };
+  const state = { deprecatedFlag: false };
+  const source = text.replace(/^\uFEFF/, "");
+  const end = frontMatterEnd(source);
+  for (const match of source.matchAll(/[^\n]*\n|[^\n]+$/g)) {
+    const line = match[0].trimEnd();
+    if (match.index < end) {
+      applyLine(mark, line, state);
+      continue;
     }
-  }
-
-  for (; i < lines.length && i < MAX_PREAMBLE_LINES; i++) {
-    const line = lines[i] ?? "";
     const trimmed = line.trim();
     if (!trimmed) continue;
     if (
       STATUS_RE.test(trimmed) ||
       SUPERSEDED_BY_RE.test(trimmed) ||
-      /^review_by:/i.test(trimmed)
+      REVIEW_BY_RE.test(trimmed) ||
+      DEPRECATED_FLAG_RE.test(trimmed)
     ) {
-      applyLine(mark, line);
+      applyLine(mark, line, state);
       continue;
     }
     if (/^#{1,6}\s+superseded\s*$/i.test(trimmed)) continue;
     break;
   }
-
+  if (state.deprecatedFlag) mark.status = "deprecated";
   return mark;
+}
+
+const DEPRECATED_WORD_G = /\b(?:deprecated|superseded)\b|已废止|已废弃/gi;
+const NEGATION_BEFORE =
+  /(?:\b(?:not|never|non|un|no\s+longer)[-\s]+|(?:未|非|不|并非|尚未)(?:被)?)$/i;
+const HEADING_TAG_PREFIX =
+  /(?:^|(?:[([（【—–:|/]|\s-)\s*)(?:(?:deprecated|superseded)\b|已废止|已废弃)/i;
+const OPENING_BANNER = /^(?:(?:deprecated|superseded)\b|已废止|已废弃)/i;
+const NEGATIVE_FLAG =
+  /^(?:(?:deprecated|superseded)\b|已废止|已废弃)\s*[:：=]\s*["']?(?:false|no|0|none|off|n\/a|not\s+applicable|否|无|未(?:废止|废弃|被取代)|现行)["']?(?:\s*(?:[#([（].*|[.;。；])?\s*$)/i;
+const OPENING_STATUS =
+  /^(?:(?:[\w-]+\s+)?status|[\p{sc=Han}]{0,4}状态)\s*[:：]\s*(.+)$/iu;
+const SELF_DEPRECATED =
+  /(?:本(?:文档|文件|规格|规范)\s*已(?:废止|废弃)|this\s+(?:doc|document|spec|specification|file)\s+is\s+(?:deprecated|superseded)\b)/i;
+
+function hasAffirmativeDeprecation(s: string): boolean {
+  for (const m of s.matchAll(DEPRECATED_WORD_G)) {
+    if (!NEGATION_BEFORE.test(s.slice(0, m.index))) return true;
+  }
+  return false;
+}
+
+/** Detect explicit self-deprecation or supersession banners in H1 headings or
+ * opening lines (excluding negated/non-tag phrases like `# Not deprecated`). */
+export function hasExplicitDeprecationMark(text: string): boolean {
+  const source = text.slice(0, 8192).replace(/^\uFEFF/, "");
+  const fmEnd = frontMatterEnd(source);
+  const raw = source
+    .slice(fmEnd)
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .split(/\r?\n/, 41);
+  let seen = 0;
+  let fence = "";
+  for (const rawLine of raw) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    if (fence) {
+      if (
+        trimmed.length >= fence.length &&
+        [...trimmed].every((c) => c === fence[0])
+      )
+        fence = "";
+      continue;
+    }
+    const open = /^(`{3,}|~{3,})/.exec(trimmed);
+    if (open) {
+      fence = open[1];
+      continue;
+    }
+    if (/^#{2,6}\s/.test(trimmed)) break;
+    if (++seen > 15) break;
+    if (/^#\s/.test(trimmed)) {
+      const title = trimmed.replace(/^#\s+/, "").trim();
+      if (HEADING_TAG_PREFIX.test(title) && hasAffirmativeDeprecation(title))
+        return true;
+      continue;
+    }
+    const clean = trimmed
+      .replace(/^(?:>\s*)+/, "")
+      .replace(/[*_`]/g, "")
+      .trim();
+    const banner = clean.replace(/^(?:\[![A-Z]+\]\s*)*[^\p{L}\p{N}]+/u, "");
+    if (
+      !NEGATIVE_FLAG.test(banner) &&
+      (OPENING_BANNER.test(banner) || SELF_DEPRECATED.test(clean))
+    )
+      return true;
+    const status = OPENING_STATUS.exec(clean);
+    if (
+      status &&
+      !/^(?:active|现行)/i.test(status[1].trim()) &&
+      hasAffirmativeDeprecation(status[1])
+    )
+      return true;
+  }
+  return false;
 }
 
 function escapesProject(raw: string): boolean {
@@ -156,8 +241,7 @@ export function resolveSupersededBy(
   root: string,
   raw: string,
 ): string | undefined {
-  if (!raw || raw.length > MAX_PATH_CHARS || escapesProject(raw))
-    return undefined;
+  if (!raw || escapesProject(raw)) return undefined;
   const normalized = raw.split(/[/\\]/).join("/");
   if (!normalized || normalized === ".") return undefined;
   const abs = path.resolve(root, normalized);

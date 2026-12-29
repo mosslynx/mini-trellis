@@ -2,7 +2,47 @@
  * Search scoring and text matching over cleaned dialogue.
  */
 
+import { mappedText, normalize } from "./lexical.js";
 import type { DialogueTurn, SearchExcerpt, SearchHit } from "./types.js";
+
+/** Split a grep query into NFKC-normalized lowercase tokens. */
+export function grepTokens(query: string | undefined): string[] {
+  if (!query) return [];
+  return normalize(query).split(/\s+/).filter(Boolean);
+}
+
+/** True iff every normalized token appears as a substring of `text`. */
+export function matchesGrepTokens(
+  text: string,
+  tokens: readonly string[],
+): boolean {
+  if (tokens.length === 0) return true;
+  const hay = normalize(text);
+  return tokens.every((tok) => hay.includes(tok));
+}
+
+/** Count total substring occurrences when every token matches; 0 otherwise. */
+export function countGrepMatches(
+  text: string,
+  tokens: readonly string[],
+): number {
+  if (tokens.length === 0) return 0;
+  const hay = normalize(text);
+  let total = 0;
+  for (const tok of tokens) {
+    let from = 0;
+    while (true) {
+      const idx = hay.indexOf(tok, from);
+      if (idx === -1) {
+        if (from === 0) return 0;
+        break;
+      }
+      total++;
+      from = idx + tok.length;
+    }
+  }
+  return total;
+}
 
 /**
  * Weighted-density relevance score:
@@ -61,7 +101,7 @@ export function searchInDialogue(
   chunkChars = 400,
 ): SearchHit {
   const dialogue = turns.filter((t) => t.kind !== "marker");
-  const tokens = kw.toLowerCase().split(/\s+/).filter(Boolean);
+  const tokens = grepTokens(kw);
   if (tokens.length === 0) {
     return {
       count: 0,
@@ -78,8 +118,9 @@ export function searchInDialogue(
   const asstExcerpts: SearchExcerpt[] = [];
 
   for (const t of dialogue) {
-    const hay = t.text.toLowerCase();
-    if (!tokens.every((tok) => hay.includes(tok))) continue;
+    const rawHay = normalize(t.text);
+    if (!tokens.every((tok) => rawHay.includes(tok))) continue;
+    const { hay, starts } = mappedText(t.text, rawHay);
 
     const hitPositions: { idx: number; tok: string }[] = [];
     const tokenFreq = new Map<string, number>();
@@ -92,7 +133,7 @@ export function searchInDialogue(
         if (idx === -1) break;
         n++;
         turnHits++;
-        hitPositions.push({ idx, tok });
+        hitPositions.push({ idx: starts[idx] ?? idx, tok });
         from = idx + tok.length;
       }
       tokenFreq.set(tok, n);
@@ -114,7 +155,7 @@ export function searchInDialogue(
       const { start, end, truncated } = chunkAround(t.text, idx, chunkChars);
       if (seenStarts.has(start)) continue;
       seenStarts.add(start);
-      const slice = hay.slice(start, end);
+      const slice = normalize(t.text.slice(start, end));
       const coverage = tokens.filter((tk) => slice.includes(tk)).length;
       const rarity = 1 / (tokenFreq.get(tok) ?? 1);
       candidates.push({ start, end, truncated, coverage, rarity });

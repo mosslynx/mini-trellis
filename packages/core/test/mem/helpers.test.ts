@@ -469,4 +469,18 @@ describe("searchInDialogue", () => {
     const r = searchInDialogue(turns, "FOO", 3);
     expect(r.excerpts.length).toBeLessThanOrEqual(3);
   });
+
+  it("maps NFKC-expanded offsets back to raw text offsets when slicing excerpts", () => {
+    const turns = [
+      {
+        role: "user" as const,
+        text: `${"\uFB03".repeat(210)} 4419 fact\n\nunrelated paragraph`,
+      },
+    ];
+    const r = searchInDialogue(turns, "4419 fact");
+    expect(r.count).toBe(2);
+    expect(r.excerpts).toHaveLength(1);
+    expect(r.excerpts[0]?.snippet).toContain("4419 fact");
+    expect(r.excerpts[0]?.snippet).not.toContain("unrelated paragraph");
+  });
 });

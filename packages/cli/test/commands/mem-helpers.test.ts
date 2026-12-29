@@ -49,9 +49,11 @@ describe("parseArgv", () => {
     expect(r.flags.limit).toBe("10");
   });
 
-  it("treats trailing --flag (no value) as boolean true", () => {
-    const r = parseArgv(["list", "--json"]);
-    expect(r.flags.json).toBe(true);
+  it("treats trailing --flag (no value) and --successor before positional as boolean true", () => {
+    expect(parseArgv(["list", "--json"]).flags.json).toBe(true);
+    const read = parseArgv(["read", "--successor", "doc:v1:abc"]);
+    expect(read.flags.successor).toBe(true);
+    expect(read.positional).toEqual(["doc:v1:abc"]);
   });
 });
 
@@ -69,10 +71,15 @@ describe("buildFilter", () => {
     expect(f.until).toBeUndefined();
   });
 
-  it("accepts pi as a platform filter", () => {
-    const f = buildFilter({ platform: "pi", global: true });
-    expect(f.platform).toBe("pi");
-    expect(f.cwd).toBeUndefined();
+  it("accepts pi and omp as platform filters", () => {
+    expect(buildFilter({ platform: "pi", global: true })).toMatchObject({
+      platform: "pi",
+      cwd: undefined,
+    });
+    expect(buildFilter({ platform: "omp", global: true })).toMatchObject({
+      platform: "omp",
+      cwd: undefined,
+    });
   });
 
   it("rejects platforms mini-trellis no longer reads", () => {

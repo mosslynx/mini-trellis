@@ -1,8 +1,27 @@
+import { checkKnowledge } from "mini-trellis-core/mem";
 import { taskInventory, selectedState, safePath } from "./task.js";
 import { sessionHost } from "./task-plans.js";
 import fs from "node:fs";
 import path from "node:path";
 import chalk from "chalk";
+import {
+  T3_DISCUSSION_DOCS_DIRS,
+  readGitHead,
+} from "../configurators/t3-discussion.js";
+import { T3_SPEC_SYNC_SKILL_PATH } from "../templates/t3-discussion/index.js";
+import {
+  isT3DiscussionProfile,
+  MANIFEST_PATH,
+  type MiniTrellisManifest,
+  type MiniTrellisProfile,
+} from "../utils/managed-manifest.js";
+import { ManagedAssetConflict } from "../utils/managed-path-safety.js";
+import {
+  resolveProjectInstallation,
+  resolveSafeProjectRoot,
+  type AgentsBlockState,
+  type ProjectInstallation,
+} from "../utils/managed-paths.js";
 import { readKiroHooksIssue } from "../utils/kiro-hooks.js";
 import {
   ANTIGRAVITY_HOOKS_PATH,
@@ -46,6 +65,7 @@ export interface DoctorCheck {
 
 export interface DoctorReport {
   ok: boolean;
+  profile?: MiniTrellisProfile;
   checks: DoctorCheck[];
   platforms: AITool[];
 }
@@ -230,8 +250,212 @@ export function readHookStatus(
     return null;
   }
 }
+const T3_DISCUSSION_STRAY_CLASSIC_PATHS = [
+  ".trellis/scripts",
+  ".trellis/tasks",
+  ".trellis/.runtime",
+  ".trellis/workflow.md",
+  ".claude/hooks",
+  ".codex/hooks.json",
+  ".codex/hooks",
+  ".cursor/hooks.json",
+  ".cursor/hooks",
+  ".agents/hooks.json",
+  ".agents/hooks",
+  ".kiro/hooks/mini-trellis.json",
+  ".zcode/hooks",
+  ".codebuddy/hooks",
+  ".opencode/plugins/session-start.js",
+  ".opencode/plugins/mini-trellis",
+  ".pi/extensions/mini-trellis",
+  ".omp/extensions/mini-trellis",
+] as const;
+
+function findStrayClassicArtifacts(cwd: string): string[] {
+  const found: string[] = T3_DISCUSSION_STRAY_CLASSIC_PATHS.filter((rel) =>
+    fs.existsSync(path.join(cwd, ...rel.split("/"))),
+  );
+  const workspaceDir = path.join(cwd, ".trellis", "workspace");
+  if (fs.existsSync(workspaceDir) && fs.statSync(workspaceDir).isDirectory()) {
+    for (const dev of fs.readdirSync(workspaceDir, { withFileTypes: true })) {
+      if (!dev.isDirectory()) continue;
+      const devDir = path.join(workspaceDir, dev.name);
+      for (const file of fs.readdirSync(devDir)) {
+        if (/^journal(?:-[^/\\]+)?\.md$/i.test(file)) {
+          found.push(`.trellis/workspace/${dev.name}/${file}`);
+        }
+      }
+    }
+  }
+  return found;
+}
+
+function buildT3DiscussionDoctorReport(
+  cwd: string,
+  agentsBlock: AgentsBlockState,
+  manifest?: MiniTrellisManifest,
+): DoctorReport {
+  const checks: DoctorCheck[] = [
+    manifest
+      ? {
+          level: "ok",
+          name: "profile",
+          detail: "t3-discussion profile active",
+        }
+      : {
+          level: "warn",
+          name: "profile",
+          detail: `t3-discussion detected from AGENTS.md, but ${MANIFEST_PATH} is missing`,
+          hint: "Run mini-trellis refresh to recreate the manifest.",
+        },
+  ];
+
+  const head = readGitHead(cwd);
+  checks.push(
+    head
+      ? {
+          level: "ok",
+          name: "git-head",
+          detail: `Git HEAD ready (${head.slice(0, 7)}) for worktrees`,
+        }
+      : {
+          level: "error",
+          name: "git-head",
+          detail:
+            "Git repository has no valid HEAD commit; T3 Discussion Room worktrees require at least one commit",
+          hint: "Run mini-trellis init --t3-discussion or create an initial git commit.",
+        },
+  );
+
+  const agentsPath = path.join(cwd, "AGENTS.md");
+  if (!fs.existsSync(agentsPath)) {
+    checks.push({
+      level: "error",
+      name: "agents-md",
+      detail: "AGENTS.md is missing",
+      hint: "Run mini-trellis init --t3-discussion or mini-trellis refresh.",
+    });
+  } else {
+    const hasManagedBlock = agentsBlock === "t3-discussion";
+    checks.push({
+      level: hasManagedBlock ? "ok" : "warn",
+      name: "agents-md",
+      detail: hasManagedBlock
+        ? "AGENTS.md is present with the managed t3-discussion block"
+        : agentsBlock === "mini-trellis"
+          ? "AGENTS.md contains a classic mini-trellis block instead of t3-discussion"
+          : "AGENTS.md exists without the managed t3-discussion block",
+      ...(hasManagedBlock
+        ? {}
+        : {
+            hint: "Run mini-trellis init --t3-discussion to append the managed block.",
+          }),
+    });
+  }
+
+  const missingDocsDirs = T3_DISCUSSION_DOCS_DIRS.filter((dir) => {
+    const abs = path.join(cwd, ...dir.split("/"));
+    return !fs.existsSync(abs) || !fs.statSync(abs).isDirectory();
+  });
+  checks.push({
+    level: missingDocsDirs.length === 0 ? "ok" : "warn",
+    name: "docs-structure",
+    detail:
+      missingDocsDirs.length === 0
+        ? "docs/specs, docs/reports, and docs/archive are present"
+        : `Missing docs directories: ${missingDocsDirs.join(", ")}`,
+    ...(missingDocsDirs.length === 0
+      ? {}
+      : {
+          hint: "Run mini-trellis init --t3-discussion to create missing docs directories.",
+        }),
+  });
+
+  const skillPresent = fs.existsSync(
+    path.join(cwd, ...T3_SPEC_SYNC_SKILL_PATH.split("/")),
+  );
+  checks.push({
+    level: skillPresent ? "ok" : "warn",
+    name: "spec-sync-skill",
+    detail: skillPresent
+      ? `${T3_SPEC_SYNC_SKILL_PATH} is present`
+      : `Missing manual spec-sync skill (${T3_SPEC_SYNC_SKILL_PATH})`,
+    ...(skillPresent
+      ? {}
+      : { hint: "Run mini-trellis refresh to restore it." }),
+  });
+
+  const strayClassic = findStrayClassicArtifacts(cwd);
+  checks.push({
+    level: strayClassic.length === 0 ? "ok" : "warn",
+    name: "classic-hooks",
+    detail:
+      strayClassic.length === 0
+        ? "no stray classic hooks, scripts, tasks, journals, or runtime files present"
+        : `Found stray classic hook/script artifact(s): ${strayClassic.join(", ")}`,
+  });
+
+  const knowledge = checkKnowledge(cwd, undefined, { hygiene: true });
+  const hygieneClean = knowledge.issues.length === 0 && !knowledge.incomplete;
+  checks.push({
+    level: hygieneClean ? "ok" : "warn",
+    name: "doc-hygiene",
+    detail: `${knowledge.counts.documents} active doc(s) checked, ${knowledge.issues.length} finding(s)${knowledge.incomplete ? " (incomplete)" : ""}`,
+    ...(hygieneClean
+      ? {}
+      : { hint: "Run mini-trellis mem check for details." }),
+  });
+
+  return {
+    ok: checks.every((check) => check.level !== "error"),
+    profile: "t3-discussion",
+    checks,
+    platforms: [],
+  };
+}
+
 export function buildDoctorReport(cwd: string): DoctorReport {
-  if (needsTrellisMigration(cwd)) {
+  let installation: ProjectInstallation;
+  try {
+    installation = resolveProjectInstallation(cwd);
+  } catch (error) {
+    if (!(error instanceof ManagedAssetConflict)) throw error;
+    const root = resolveSafeProjectRoot(cwd);
+    const t3Profile = isT3DiscussionProfile(root);
+    return {
+      ok: false,
+      ...(t3Profile ? { profile: "t3-discussion" as const } : {}),
+      checks: [{ level: "error", name: "instructions", detail: error.message }],
+      platforms: t3Profile ? [] : [...getConfiguredPlatforms(root)],
+    };
+  }
+  const root = installation.root;
+  if (installation.kind === "corrupt") {
+    return {
+      ok: false,
+      checks: [
+        {
+          level: "error",
+          name: "manifest",
+          detail: installation.detail,
+          hint: `Inspect or remove ${MANIFEST_PATH} before running maintenance commands.`,
+        },
+      ],
+      platforms: [],
+    };
+  }
+  if (installation.kind === "t3-discussion") {
+    return buildT3DiscussionDoctorReport(
+      root,
+      installation.agentsBlock,
+      installation.manifest,
+    );
+  }
+  const agentsBlock = installation.agentsBlock;
+  if (
+    installation.kind === "legacy" ||
+    needsTrellisMigration(root, agentsBlock, false)
+  ) {
     return {
       ok: false,
       checks: [
@@ -242,18 +466,18 @@ export function buildDoctorReport(cwd: string): DoctorReport {
             "Trellis workflow detected; run mini-trellis migrate --dry-run",
         },
       ],
-      platforms: [...getConfiguredPlatforms(cwd)],
+      platforms: [...getConfiguredPlatforms(root)],
     };
   }
   const checks: DoctorCheck[] = [];
   try {
     const base = ".trellis/.runtime/task-locks";
-    const dir = safePath(cwd, base);
+    const dir = safePath(root, base);
     if (fs.existsSync(dir))
       for (const lock of fs
         .readdirSync(dir)
         .filter((name) => /^[a-z0-9-]+\.lock$/.test(name))) {
-        const file = safePath(cwd, `${base}/${lock}/owner.json`);
+        const file = safePath(root, `${base}/${lock}/owner.json`);
         let detail = "Owner unknown. Verify whether a writer is active.";
         if (
           fs.existsSync(file) &&
@@ -288,10 +512,10 @@ export function buildDoctorReport(cwd: string): DoctorReport {
     });
   }
   const exists = (relative: string): boolean =>
-    fs.existsSync(path.join(cwd, relative));
+    fs.existsSync(path.join(root, relative));
 
   const runtimeStatus = (platform: AITool): RuntimeStatus | null =>
-    readHookStatus(cwd, platform);
+    readHookStatus(root, platform);
 
   const workflowReady =
     exists(".trellis") && exists(".trellis/scripts/add_session.py");
@@ -302,14 +526,9 @@ export function buildDoctorReport(cwd: string): DoctorReport {
       ? ".trellis and add_session.py are present"
       : "missing .trellis or .trellis/scripts/add_session.py; run mini-trellis init",
   });
-  checks.push(recordingCheck(cwd));
+  checks.push(recordingCheck(root));
 
-  const agents = exists("AGENTS.md")
-    ? fs.readFileSync(path.join(cwd, "AGENTS.md"), "utf8")
-    : "";
-  const agentsReady =
-    agents.includes("<!-- TRELLIS:START -->") &&
-    agents.includes("<!-- TRELLIS:END -->");
+  const agentsReady = agentsBlock === "mini-trellis";
   checks.push({
     level: agentsReady ? "ok" : "warn",
     name: "instructions",
@@ -318,8 +537,8 @@ export function buildDoctorReport(cwd: string): DoctorReport {
       : "AGENTS.md is missing the managed mini-trellis block; run init to add it",
   });
 
-  const platforms = [...getConfiguredPlatforms(cwd)];
-  const inventory = taskInventory(cwd);
+  const platforms = [...getConfiguredPlatforms(root)];
+  const inventory = taskInventory(root, undefined, installation);
   const helpers = [
     "task_record.py",
     "task-record.cjs",
@@ -345,7 +564,7 @@ export function buildDoctorReport(cwd: string): DoctorReport {
       .filter(Boolean)
       .join(". "),
   });
-  const host = sessionHost(cwd);
+  const host = sessionHost(root);
   checks.push({
     name: "task-session",
     level: host ? "ok" : "unknown",
@@ -353,7 +572,7 @@ export function buildDoctorReport(cwd: string): DoctorReport {
   });
   let permission: string | undefined;
   try {
-    const selected = selectedState(cwd);
+    const selected = selectedState(root);
     permission = selected?.permission;
     const binding = selected?.binding ?? (host ? "unbound" : "no-session");
     checks.push({
@@ -415,7 +634,7 @@ export function buildDoctorReport(cwd: string): DoctorReport {
           : "Use explicit task ID or path. Automatic session binding unverified.",
     });
   }
-  const openCodeVersions = installedOpenCodeVersions(cwd);
+  const openCodeVersions = installedOpenCodeVersions(root);
   if (openCodeVersions.length > 1)
     checks.push({
       level: "error",
@@ -438,7 +657,7 @@ export function buildDoctorReport(cwd: string): DoctorReport {
   for (const platform of Object.keys(AI_TOOLS) as AITool[]) {
     if (platform === "antigravity") {
       if (!platforms.includes(platform)) continue;
-      const registration = readAntigravityRegistration(cwd);
+      const registration = readAntigravityRegistration(root);
       const name = "antigravity-config";
       if (registration.state === "invalid")
         checks.push({ name, level: "error", detail: registration.detail });
@@ -467,7 +686,7 @@ export function buildDoctorReport(cwd: string): DoctorReport {
     }
     if (platform === "zcode") {
       if (!platforms.includes("zcode")) continue;
-      const conflict = findZCodeSkillConflict(cwd, PLATFORM_CHECKS.zcode);
+      const conflict = findZCodeSkillConflict(root, PLATFORM_CHECKS.zcode);
       if (conflict)
         checks.push({
           name: "zcode-skills",
@@ -477,7 +696,7 @@ export function buildDoctorReport(cwd: string): DoctorReport {
     }
     if (platform === "kiro" && exists(".kiro/hooks/mini-trellis.json")) {
       const issue = readKiroHooksIssue(
-        path.join(cwd, ".kiro/hooks/mini-trellis.json"),
+        path.join(root, ".kiro/hooks/mini-trellis.json"),
         true,
       );
       if (issue)
@@ -502,7 +721,7 @@ export function buildDoctorReport(cwd: string): DoctorReport {
     });
     if (platform === "codebuddy" && exists(".codebuddy/settings.json")) {
       const issue = readCodeBuddySettingsIssue(
-        path.join(cwd, ".codebuddy/settings.json"),
+        path.join(root, ".codebuddy/settings.json"),
         true,
       );
       if (issue)
@@ -514,7 +733,7 @@ export function buildDoctorReport(cwd: string): DoctorReport {
     }
     if (platform === "zcode") {
       if (exists(".zcode/config.json")) {
-        const file = path.join(cwd, ".zcode/config.json");
+        const file = path.join(root, ".zcode/config.json");
         const issue = readZCodeConfigIssue(file, true);
         if (issue)
           checks.push({ name: "zcode-config", level: "error", detail: issue });
@@ -560,7 +779,7 @@ export function buildDoctorReport(cwd: string): DoctorReport {
       let triggerLevel: DoctorLevel = "unknown";
       let triggerDetail = "host delivery is unknown until a real session runs";
       try {
-        const content = fs.readFileSync(path.join(cwd, triggerPath), "utf8");
+        const content = fs.readFileSync(path.join(root, triggerPath), "utf8");
         if (content.includes(marker)) {
           triggerLevel = "ok";
           triggerDetail = `trigger asset contains ${marker}`;
@@ -580,7 +799,7 @@ export function buildDoctorReport(cwd: string): DoctorReport {
       if (platform === "dsh") continue;
       if (platform === "cursor") {
         const issue = readCursorHooksConfigIssue(
-          path.join(cwd, ".cursor/hooks.json"),
+          path.join(root, ".cursor/hooks.json"),
           true,
         );
         if (issue) {

@@ -5,6 +5,7 @@ import {
   hasMatchingHooksJson,
   matchHookInDir,
   scrubHooksJson,
+  scrubManagedMarkdownBlock,
 } from "../../src/utils/uninstall-scrubbers.js";
 
 describe("uninstall-scrubbers hook path matchers", () => {
@@ -213,5 +214,62 @@ describe("uninstall-scrubbers hook path matchers", () => {
     expect(scrubHooksJson("{not-json", [claudeLegacy], "nested").content).toBe(
       "{not-json",
     );
+  });
+
+  it("removes only the managed Markdown block and its adjacent separator without altering user whitespace", () => {
+    const start = "<!-- TRELLIS:START -->";
+    const end = "<!-- TRELLIS:END -->";
+    const block = `${start}\nManaged text\n${end}`;
+    const userBefore = "first\n\n\nsecond  \n";
+
+    // Appended block round-trips user content byte-for-byte.
+    expect(
+      scrubManagedMarkdownBlock(`${userBefore}\n${block}\n`, start, end),
+    ).toEqual({
+      content: userBefore,
+      fullyEmpty: false,
+    });
+
+    // Leading block preserves trailing user whitespace verbatim.
+    expect(
+      scrubManagedMarkdownBlock(`${block}\n\n${userBefore}`, start, end),
+    ).toEqual({
+      content: userBefore,
+      fullyEmpty: false,
+    });
+
+    // Mid-file block preserves blank lines and trailing spaces on both sides.
+    expect(
+      scrubManagedMarkdownBlock(
+        `first\n\n\nsecond  \n\n${block}\n\nthird  \n\n\nfourth\n`,
+        start,
+        end,
+      ),
+    ).toEqual({
+      content: "first\n\n\nsecond  \n\nthird  \n\n\nfourth\n",
+      fullyEmpty: false,
+    });
+
+    // Managed-only file becomes fullyEmpty; whitespace-only user content is preserved.
+    expect(scrubManagedMarkdownBlock(`${block}\n`, start, end)).toEqual({
+      content: "",
+      fullyEmpty: true,
+    });
+    expect(scrubManagedMarkdownBlock(`\n \n${block}\n`, start, end)).toEqual({
+      content: "\n ",
+      fullyEmpty: false,
+    });
+    expect(scrubManagedMarkdownBlock(`hi\n${block}\n`, start, end)).toEqual({
+      content: "hi",
+      fullyEmpty: false,
+    });
+    expect(scrubManagedMarkdownBlock(`hi\n\n${block}\n`, start, end)).toEqual({
+      content: "hi\n",
+      fullyEmpty: false,
+    });
+    expect(scrubManagedMarkdownBlock(`hi\n\n\n${block}\n`, start, end)).toEqual({
+      content: "hi\n\n",
+      fullyEmpty: false,
+    });
   });
 });
