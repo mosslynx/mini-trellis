@@ -6,17 +6,17 @@ Run project commands from the repository root. `mini-trellis --help`, `<command>
 
 | Command | Purpose | Options |
 | --- | --- | --- |
-| `init` | Create project knowledge directories and agent integration files | `-u, --user <name>`, agent flags, `-y`, `-f`, `-s` |
+| `init` | Create project knowledge directories and agent integration files | `-u, --user <name>`, agent flags or `--t3-discussion`, `-y`, `-f`, `-s` |
 | `migrate` | Convert a Trellis installation | `--dry-run`, `-y`, `--opencode-version <version>` |
 | `upgrade` | Update the global CLI and refresh the current initialized project | `--dry-run`, `--tag <tag-or-version>` |
-| `refresh` | Update managed project files | `--dry-run`, `--json`, agent flags, `--opencode-version <version>` |
+| `refresh` | Update managed project files | `--dry-run`, `--json`, agent flags or `--t3-discussion`, `--opencode-version <version>` |
 | `doctor` | Inspect configuration, files, and the last observed hook result | `--json` |
 | `status` | Review selected work, project counts and last observed hooks | `--json` |
 | `platforms` | List configured agents | `--json` |
 | `task` | Create and continue multi-step work | `create`, `list`, `find`, `context`, `show`, `select`, `pause`, `resume`, `permission`, step checks, `complete` |
 | `uninstall` | Remove the project's integration and all of `.trellis/` | `--dry-run`, `-y` |
 
-Init and refresh accept `--claude`, `--codex`, `--cursor`, `--opencode`, `--pi`, `--omp`, `--kiro`, `--dsh`, `--codebuddy`, `--zcode`, and `--antigravity`. OpenCode also accepts `--opencode-version 1|2`.
+Init and refresh accept `--claude`, `--codex`, `--cursor`, `--opencode`, `--pi`, `--omp`, `--kiro`, `--dsh`, `--codebuddy`, `--zcode`, and `--antigravity`, or the standalone `--t3-discussion` profile. OpenCode also accepts `--opencode-version 1|2`. `--t3-discussion` cannot be combined with classic host flags; it scaffolds a Python-free, hookless `AGENTS.md`, `docs/{README.md,specs,reports,archive}`, `.agents/skills/mini-trellis-t3-spec-sync/SKILL.md`, and (for non-Git or unborn repositories) an isolated initial Git commit of T3-owned scaffold files only. `task` is disabled in `t3-discussion` projects.
 
 For init, `-y` accepts defaults, `-s` skips existing files, and `-f` overwrites existing files. Prefer ordinary init and review its prompts when adding an integration. Refresh applies normal managed updates directly; replacements requiring confirmation are listed in one `[y/N]` prompt. See [upgrade and refresh](upgrade.md).
 
@@ -55,7 +55,7 @@ Ordinary Markdown plans provide read-only previews. Open the original to check a
 
 ## Memory commands
 
-`mini-trellis mem check [--path relative-path] [--json]` checks local documents without writing. See [search and recall](recall.md) for status marks, duplicates, broken links and rules needing review.
+`mini-trellis mem check [--path relative-path] [--hygiene] [--json]` checks local documents without writing. Pass `--hygiene` (enabled automatically in `t3-discussion` projects) to check oversized active docs, deprecated/superseded specs under `docs/specs/`, and relative directory links. See [search and recall](recall.md) for status marks, duplicates, broken links and rules needing review.
 
 | Command | Reads | Typical use |
 | --- | --- | --- |
@@ -77,15 +77,19 @@ Ordinary Markdown plans provide read-only previews. Open the original to check a
 | --- | --- | --- |
 | `--path <path>` | docs, recall | Restrict document discovery to this project path; no link expansion. Recall still searches dialogue. |
 | `--cwd <path>` | docs, recall, read, list, search, context, extract | Choose the project; defaults to the working directory |
-| `--platform <name>` | recall and session commands | `claude`, `codex`, `opencode`, `pi`, or `all`; defaults to all |
+| `--platform <name>` | recall and session commands | `claude`, `codex`, `opencode`, `pi`, `omp`, `antigravity`, or `all`; defaults to all |
 | `--global` | list, search, context, extract | Include all projects; recall rejects this option |
+| `--source <kind>` | recall | `docs`, `history`, or `all`; defaults to all |
+| `--continue <next>` | recall, read | Fetch the next page of recall hits or unread document text using the returned token |
+| `--successor` | read | Open the verified replacement of one superseded document ref |
+| `--hygiene` | check | Enable document hygiene checks (oversized active docs, deprecated active specs, directory links; auto in `t3-discussion`) |
 | `--since`, `--until` | Session selection | Inclusive date bounds (`YYYY-MM-DD`) |
 | `--limit N` | recall, list, search, projects | Defaults: recall 3, list/search 50, projects 30 |
 | `--grep "words"` | context, extract | Match turns; multiple words use AND |
 | `--turns N` | context | Matching turns to return; default 3 |
 | `--around N` | context | Neighboring turns per match; default 1 |
 | `--max-chars N` | recall, read, context | Output budget; defaults 3000 / 4000 / 6000 |
-| `--include-children` | search, context | Merge OpenCode V1 child sessions into parents |
+| `--include-children` | search, context | Merge OpenCode V1, Oh My Pi, or Antigravity child sessions into parents |
 | `--phase <name>` | extract | `brainstorm`, `implement`, or `all`; defaults to all |
 | `--json` | All memory commands except help | Machine-readable output |
 
@@ -110,6 +114,7 @@ These are instructions used inside the coding agent, rather than additional `min
 | `mini-trellis-remember` | Update the owning topic and record a dated entry when needed |
 | `mini-trellis-update-spec` | Maintain a durable project convention |
 | `mini-trellis-session-insight` | Organize selected conversations or text exports into project documents |
+| `mini-trellis-t3-spec-sync` | Manual stage wrap-up checklist (`--t3-discussion`): sync `docs/specs/`, archive finished reports/superseded specs, and run `mem check` |
 
 | Agent | Recording entry |
 | --- | --- |

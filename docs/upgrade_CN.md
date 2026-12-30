@@ -63,7 +63,7 @@ mini-trellis uninstall --dry-run
 mini-trellis uninstall
 ```
 
-交互命令会请求确认，`-y` 跳过该提示。单独卸载全局 npm 包不会清理项目文件：
+交互命令会请求确认且默认取消（`[y/N]`），`-y` 跳过该提示。`AGENTS.md` 受管区块之外的用户内容会原样保留；在 `--t3-discussion` 模式下，卸载仅移除经清单核验的 T3 受管脚手架文件与空目录，保留用户在 `docs/` 下编写的文档。单独卸载全局 npm 包不会清理项目文件：
 
 ```bash
 npm uninstall -g mini-trellis

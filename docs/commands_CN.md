@@ -6,17 +6,17 @@
 
 | 命令 | 用途 | 参数 |
 | --- | --- | --- |
-| `init` | 创建项目知识目录与 Agent 集成文件 | `-u, --user <name>`、平台参数、`-y`、`-f`、`-s` |
+| `init` | 创建项目知识目录与 Agent 集成文件 | `-u, --user <name>`、平台参数或 `--t3-discussion`、`-y`、`-f`、`-s` |
 | `migrate` | 转换 Trellis 安装 | `--dry-run`、`-y`、`--opencode-version <version>` |
 | `upgrade` | 更新全局 CLI，并刷新当前已初始化项目 | `--dry-run`、`--tag <标签或版本>` |
-| `refresh` | 更新受管项目文件 | `--dry-run`、`--json`、平台参数、`--opencode-version <version>` |
+| `refresh` | 更新受管项目文件 | `--dry-run`、`--json`、平台参数或 `--t3-discussion`、`--opencode-version <version>` |
 | `doctor` | 检查配置、文件和最近观察到的 Hook 结果 | `--json` |
 | `status` | 只读查看当前选择、任务与知识统计、各宿主最近的 Hook 状态 | `--json` |
 | `platforms` | 列出已配置的 Agent | `--json` |
 | `task` | 创建和续接需要多步跟进的任务 | `create`、`list`、`find`、`context`、`show`、`select`、`pause`、`resume`、`permission`、步骤检查、`complete` |
 | `uninstall` | 删除项目集成与整个 `.trellis/` | `--dry-run`、`-y` |
 
-init 和 refresh 接受 `--claude`、`--codex`、`--cursor`、`--opencode`、`--pi`、`--omp`、`--kiro`、`--dsh`、`--codebuddy`、`--zcode` 和 `--antigravity`。OpenCode 还可选 `--opencode-version 1|2`。
+init 和 refresh 接受 `--claude`、`--codex`、`--cursor`、`--opencode`、`--pi`、`--omp`、`--kiro`、`--dsh`、`--codebuddy`、`--zcode` 和 `--antigravity`，或单独指定 `--t3-discussion` 轻量讨论室模式。OpenCode 还可选 `--opencode-version 1|2`。`--t3-discussion` 与经典宿主参数互斥：免 Python、不装任何 Hook/任务/日志，生成通用 `AGENTS.md`、`docs/{README.md,specs,reports,archive}`、`.agents/skills/mini-trellis-t3-spec-sync/SKILL.md`，并在空非 Git 目录或 0 提交仓库中隔离创建仅含 T3 脚手架的首次 Git 提交；该模式下禁用 `task`。
 
 init 的 `-y` 接受默认选项，`-s` 跳过已有文件，`-f` 覆盖已有文件。添加集成时建议使用普通 init 并检查提示。refresh 直接更新常规受管文件；需要覆盖确认时，列出文件并统一询问 `[y/N]`。详见[升级与刷新](upgrade_CN.md)。
 
@@ -55,7 +55,7 @@ Claude Code、Codex 和 Antigravity 分别使用 `CLAUDE_CODE_SESSION_ID`、`COD
 
 ## 记忆命令
 
-`mini-trellis mem check [--path 相对路径] [--json]` 只读检查本地文档。[检索与召回](recall_CN.md)解释状态、重复文档、断链和待复核规则。
+`mini-trellis mem check [--path 相对路径] [--hygiene] [--json]` 只读检查本地文档。加上 `--hygiene`（`t3-discussion` 模式自动启用）可额外检出超长活跃文档、滞留在 `docs/specs/` 下的废弃/旧版规范与相对目录断链。[检索与召回](recall_CN.md)解释状态、重复文档、断链和待复核规则。
 
 | 命令 | 读取内容 | 典型用途 |
 | --- | --- | --- |
@@ -77,15 +77,19 @@ Claude Code、Codex 和 Antigravity 分别使用 `CLAUDE_CODE_SESSION_ID`、`COD
 | --- | --- | --- |
 | `--path <path>` | docs、recall | 只查指定项目内文档路径，不扩展链接；recall 仍查对话 |
 | `--cwd <path>` | docs、recall、read、list、search、context、extract | 选择项目，默认当前工作目录 |
-| `--platform <name>` | recall、会话命令 | `claude`、`codex`、`opencode`、`pi` 或 `all`，默认 all |
+| `--platform <name>` | recall、会话命令 | `claude`、`codex`、`opencode`、`pi`、`omp`、`antigravity` 或 `all`，默认 all |
 | `--global` | list、search、context、extract | 包含所有项目；recall 不接受该参数 |
+| `--source <kind>` | recall | `docs`、`history` 或 `all`，默认 all |
+| `--continue <next>` | recall、read | 使用上次返回的游标续读下一页召回结果或同一文档剩余正文 |
+| `--successor` | read | 直接打开单条已替代文档引用对应的最新有效替代规范 |
+| `--hygiene` | check | 开启文档卫生规则（超长活跃文档、`docs/specs/` 旧规范、目录链接；`t3-discussion` 自动开启） |
 | `--since`、`--until` | 会话筛选 | 包含边界的日期范围，格式 `YYYY-MM-DD` |
 | `--limit N` | recall、list、search、projects | 默认分别为 3、50、50、30 |
 | `--grep "词项"` | context、extract | 按词项筛选轮次，多个词使用 AND |
 | `--turns N` | context | 返回的命中轮次，默认 3 |
 | `--around N` | context | 每条命中的相邻轮次，默认 1 |
 | `--max-chars N` | recall、read、context | 输出预算，默认 3000 / 4000 / 6000 |
-| `--include-children` | search、context | 将 OpenCode V1 子会话合入父会话 |
+| `--include-children` | search、context | 将 OpenCode V1、Oh My Pi 或 Antigravity 子会话合入父会话 |
 | `--phase <name>` | extract | `brainstorm`、`implement` 或 `all`，默认 all |
 | `--json` | 除 help 外的全部记忆命令 | 输出机器可读 JSON |
 
@@ -110,6 +114,7 @@ mini-trellis mem search "回调" --cwd /path/to/project
 | `mini-trellis-remember` | 更新已有主题，按需记录日志 |
 | `mini-trellis-update-spec` | 维护长期项目约定 |
 | `mini-trellis-session-insight` | 将选定对话或文本导出整理成项目文档 |
+| `mini-trellis-t3-spec-sync` | T3 讨论室模式手动阶段收尾清单：同步 `docs/specs/`、归档已完成报告与旧规范至 `docs/archive/` 并执行 `mem check` |
 
 | Agent | 记录入口 |
 | --- | --- |

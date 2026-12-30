@@ -5,7 +5,7 @@ Start in the root of your Git repository. An existing Trellis installation shoul
 ## Requirements
 
 - Node.js 18.17 or later
-- Python 3.9 or later (`python3` on macOS/Linux, `python` on Windows)
+- Python 3.9 or later (`python3` on macOS/Linux, `python` on Windows; required for classic host hooks and `task` scripts, not required for `--t3-discussion`)
 - Git and a supported coding agent
 
 ## Install the CLI
@@ -13,7 +13,7 @@ Start in the root of your Git repository. An existing Trellis installation shoul
 This fork requires pnpm 10 or later. Run these commands from the parent directory of the source checkout. `npm link` points the global command at this build. To try the CLI without linking it, run `node packages/cli/bin/mini-trellis.js --version` from the root after building.
 
 ```bash
-git clone --branch v0.5.0-local https://github.com/mosslynx/mini-trellis.git
+git clone --branch v0.5.1-local https://github.com/mosslynx/mini-trellis.git
 cd mini-trellis
 pnpm install --frozen-lockfile
 pnpm build
@@ -22,7 +22,7 @@ npm link
 mini-trellis --version
 ```
 
-Confirm the output is `0.5.0-local`, then switch to the target project root. For an existing installation, read the [upgrade guide](upgrade.md).
+Confirm the output is `0.5.1-local`, then switch to the target project root. For an existing installation, read the [upgrade guide](upgrade.md).
 
 ## Set up the project
 
@@ -39,7 +39,7 @@ You can combine flags:
 mini-trellis init -u your-name --claude --codex
 ```
 
-v0.5.0-local supports `--claude`, `--codex`, `--cursor`, `--opencode`, `--pi`, `--omp`, `--kiro`, `--dsh`, `--codebuddy`, `--zcode`, and `--antigravity`. See [Agent setup](agents.md) for trust prompts and platform differences.
+v0.5.1-local supports `--claude`, `--codex`, `--cursor`, `--opencode`, `--pi`, `--omp`, `--kiro`, `--dsh`, `--codebuddy`, `--zcode`, `--antigravity`, and the standalone hookless `--t3-discussion` profile (`mini-trellis init --t3-discussion`). See [Agent setup](agents.md) for trust prompts and platform differences.
 
 Initialization creates `.trellis/`, the managed instruction block, and the selected agent's integration files. Existing project knowledge is retained. A developer journal lives under `.trellis/workspace/<name>/`. Initialization writes files; review and commit the changes with your usual Git workflow.
 

@@ -1,23 +1,24 @@
 # Agent setup
 
-All listed integrations can use project Markdown. Startup delivery, raw conversation reading, and compact recovery depend on the platform. This page covers v0.5.0-local.
+All listed integrations can use project Markdown. Startup delivery, raw conversation reading, and compact recovery depend on the platform. This page covers v0.5.1-local.
 
 ## Capabilities
 
 | Agent | Init flag | Knowledge entry | Local history | Compact handoff |
 | --- | --- | --- | --- | --- |
 | Claude Code | `--claude` | SessionStart | Yes | Current session / boundary |
-| Codex | `--codex` | Project hook, after trust | Yes | Current session / boundary |
+| Codex | `--codex` | Project hook, after trust | Yes (`.jsonl`, `.jsonl.zst`, archived) | Current session / boundary |
 | Cursor | `--cursor` | Local sessionStart and skills | — | Saved project documents |
 | OpenCode V1 | `--opencode --opencode-version 1` | Plugin | Yes | Select session manually |
 | OpenCode V2 | `--opencode` | Each outgoing request | — | Saved project documents |
 | Pi | `--pi` | Extension and command | Yes | Select session manually |
-| Oh My Pi (OMP) | `--omp` | Native extension and command | — | Saved project documents |
+| Oh My Pi (OMP) | `--omp` | Native extension and command | Yes | Select session manually |
 | Kiro CLI V3 / IDE 1.x | `--kiro` | SessionStart and skills | — | Saved project documents |
 | DeepSeek Harness | `--dsh` | Instructions and skills | — | Saved project documents |
 | CodeBuddy CLI / IDE | `--codebuddy` | SessionStart and skills | — | Saved project documents |
 | ZCode | `--zcode` | SessionStart, after trust | — | Saved project documents |
-| Google Antigravity | `--antigravity` | Project skills and SessionStart on supported builds | — | Saved project documents |
+| Google Antigravity | `--antigravity` | Project skills and SessionStart + PreInvocation | Yes | Tail checkpoint / current task |
+| T3 Discussion Room | `--t3-discussion` | Hookless `AGENTS.md`, `docs/`, and stage-sync skill | Via host (`codex` / `antigravity` / `omp` / `claude`) | Saved `docs/specs/` |
 
 A dash means native transcripts are not parsed. You can supply Markdown/text exports to [session-insight](history.md). Combine init flags to use more than one agent in a repository.
 
@@ -41,7 +42,7 @@ mini-trellis init -u your-name --codex
 3. If your Codex version requires it, enable `hooks = true` under `[features]` in user configuration.
 4. Run `mini-trellis doctor` and start a new session.
 
-Use `$mini-trellis-remember`. Project trust and hook trust are checked separately. For history lookup, use `--platform codex` and the full session ID from JSON or the compact hint.
+Use `$mini-trellis-remember`. Project trust and hook trust are checked separately. For history lookup, use `--platform codex` and the full session ID from JSON or the compact hint; both active `.jsonl`/`.jsonl.zst` transcripts and `~/.codex/archived_sessions` are searched.
 
 
 ## Cursor
@@ -184,7 +185,7 @@ Review Pi's project trust prompt, then start a new host session after installing
 
 The agent updates the existing topic, reads it back, then writes a journal entry linking to it. In a later session, ask the agent for the callback retry rule, or run `mini-trellis mem recall "callback retry"` in a terminal. `mini-trellis-session-insight` can organize a supplied Markdown/text export into the existing project documents; `mini-trellis-update-spec` maintains lasting contracts. Ask for either skill by name in the chat.
 
-Pi local conversation history is searchable. OMP recall uses saved project Markdown; to organize an OMP conversation, supply a Markdown/text export. See the official [Pi prompt template](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/prompt-templates.md) and [OMP discovery](https://github.com/can1357/oh-my-pi/blob/v18.18.3/docs/extension-loading.md) documentation.
+Both Pi (`--platform pi`) and Oh My Pi (`--platform omp`) local conversation histories are searchable natively. The OMP adapter parses `~/.omp/agent/sessions` (including OMP v19 two-line `title` + `session` headers, root and subdirectory buckets, custom `sessionDir`, and `--include-children` nested sub-agent sessions), and the extension caches static catalog sections per session while keeping active task context live. See the official [Pi prompt template](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/prompt-templates.md) and [OMP discovery](https://github.com/can1357/oh-my-pi/blob/v18.18.3/docs/extension-loading.md) documentation.
 
 <a id="kiro"></a>
 ## Kiro CLI and IDE
@@ -230,3 +231,20 @@ mini-trellis init -u your-name --dsh
 ```
 
 The integration installs `.dsh/skills/` and project instructions. Use the `mini-trellis-remember` skill, and call `mem recall` when project knowledge is relevant. There is no project-level SessionStart integration, and the compressed DSH transcript format is not parsed.
+
+<a id="t3-discussion"></a>
+## T3 Discussion Room (`--t3-discussion`)
+
+For multi-agent discussion rooms and isolated implementation worktrees where hooks, Python scripts, and per-session task files would add unnecessary overhead:
+
+```bash
+mini-trellis init --t3-discussion
+mini-trellis doctor
+```
+
+`--t3-discussion` is mutually exclusive with classic host flags and requires no Python runtime:
+
+- Scaffolds a lean, model-agnostic `AGENTS.md`, `docs/{README.md,specs,reports,archive}`, `.trellis/.manifest.json`, and `.agents/skills/mini-trellis-t3-spec-sync/SKILL.md` (discovered natively by Codex, Google Antigravity, and Oh My Pi).
+- Ensures a valid Git `HEAD` so worktrees can branch immediately: existing `HEAD` commits are left untouched, while non-Git or unborn repositories receive an isolated initial commit via a temporary `GIT_INDEX_FILE` containing only T3-owned scaffold files.
+- Enables document hygiene checks (`mem check` automatically includes `--hygiene`: `oversized-doc` > 20 KB / 400 lines, `deprecated-spec` under `docs/specs/`, and relative file/directory link checks).
+- Wrap up each implementation stage manually with `mini-trellis-t3-spec-sync` to update `docs/specs/`, move finished stage reports and superseded specs to `docs/archive/`, and pass `mini-trellis mem check`.

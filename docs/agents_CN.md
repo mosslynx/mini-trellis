@@ -1,6 +1,6 @@
 # Agent 配置
 
-以下集成都可以使用项目 Markdown。启动入口、原始对话读取和 compact 恢复因平台而异。本页对应 v0.5.0-local。
+以下集成都可以使用项目 Markdown。启动入口、原始对话读取和 compact 恢复因平台而异。本页对应 v0.5.1-local。
 
 <a id="capabilities"></a>
 ## 平台能力
@@ -8,17 +8,18 @@
 | Agent | 初始化参数 | 知识入口 | 本地历史 | compact 交接 |
 | --- | --- | --- | --- | --- |
 | Claude Code | `--claude` | SessionStart | 支持 | 当前会话与压缩边界 |
-| Codex | `--codex` | 信任后的项目 Hook | 支持 | 当前会话与压缩边界 |
+| Codex | `--codex` | 信任后的项目 Hook | 支持（含 `.jsonl.zst` 与归档） | 当前会话与压缩边界 |
 | Cursor | `--cursor` | 本地 sessionStart 与技能 | — | 已保存的项目文档 |
 | OpenCode V1 | `--opencode --opencode-version 1` | 插件 | 支持 | 手动选择会话 |
 | OpenCode V2 | `--opencode` | 每次模型请求 | — | 已保存的项目文档 |
 | Pi | `--pi` | 扩展与命令 | 支持 | 手动选择会话 |
-| Oh My Pi (OMP) | `--omp` | 原生扩展与命令 | — | 已保存的项目文档 |
+| Oh My Pi (OMP) | `--omp` | 原生扩展与命令 | 支持 | 手动选择会话 |
 | Kiro CLI V3 / IDE 1.x | `--kiro` | SessionStart 与技能 | — | 已保存的项目文档 |
 | DeepSeek Harness | `--dsh` | 项目说明与技能 | — | 已保存的项目文档 |
 | CodeBuddy CLI / IDE | `--codebuddy` | SessionStart 与技能 | — | 已保存的项目文档 |
 | ZCode | `--zcode` | 信任后的 SessionStart | — | 已保存的项目文档 |
-| Google Antigravity | `--antigravity` | 项目技能与支持版本的 SessionStart | — | 已保存的项目文档 |
+| Google Antigravity | `--antigravity` | 项目技能与 `SessionStart` + `PreInvocation` | 支持 | 尾部检查点与当前任务 |
+| T3 讨论室模式 | `--t3-discussion` | 无 Hook `AGENTS.md`、`docs/` 与阶段收尾技能 | 通过宿主读取（`codex` / `antigravity` / `omp` / `claude`） | 已保存的 `docs/specs/` |
 
 “—”表示尚未解析该平台的原始对话。可以提供 Markdown/文本导出供 [session-insight](history_CN.md) 整理。同一仓库可组合多个初始化参数。
 
@@ -42,7 +43,7 @@ mini-trellis init -u your-name --codex
 3. 当前 Codex 版本要求显式开启时，在用户配置的 `[features]` 下启用 `hooks = true`。
 4. 运行 `mini-trellis doctor`，再开启新会话。
 
-记录使用 `$mini-trellis-remember`。项目信任和 Hook 信任分别检查。读取历史时使用 `--platform codex`，并从 JSON 结果或 compact 提示中取得完整会话 ID。
+记录使用 `$mini-trellis-remember`。项目信任和 Hook 信任分别检查。读取历史时使用 `--platform codex`，并从 JSON 结果或 compact 提示中取得完整会话 ID；同时覆盖活跃 `.jsonl`、`.jsonl.zst` 压缩会话与 `~/.codex/archived_sessions` 归档目录。
 
 
 <a id="cursor"></a>
@@ -188,7 +189,7 @@ Pi 按宿主提示确认项目信任，安装或刷新后新开宿主会话。�
 
 Agent 更新已有主题并回读核对，再写入带主题链接的 journal。下次会话直接询问“项目的回调重试规则是什么”，或在终端运行 `mini-trellis mem recall "回调重试"`。需要整理 Markdown/text 对话导出时，在对话中要求使用 `mini-trellis-session-insight`；维护长期约定时要求使用 `mini-trellis-update-spec`。
 
-Pi 支持检索本地原始会话；OMP 的召回读取已保存的项目 Markdown，整理 OMP 对话时提供 Markdown/text 导出。宿主机制参考官方 [Pi 提示模板](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/prompt-templates.md)与 [OMP 资源发现](https://github.com/can1357/oh-my-pi/blob/v18.18.3/docs/extension-loading.md)。
+Pi（`--platform pi`）与 Oh My Pi（`--platform omp`）均支持原生检索本地原始会话。OMP 适配器支持读取 `~/.omp/agent/sessions`（含 OMP v19 首行 `title` + 次行 `session` 双行头部、根目录与子目录分桶、自定义 `sessionDir`，以及 `--include-children` 子代理会话合并），扩展按会话缓存静态知识目录并保持当前任务状态实时更新。宿主机制参考官方 [Pi 提示模板](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/prompt-templates.md)与 [OMP 资源发现](https://github.com/can1357/oh-my-pi/blob/v18.18.3/docs/extension-loading.md)。
 
 <a id="kiro"></a>
 ## Kiro CLI 与 IDE
@@ -234,3 +235,20 @@ mini-trellis init -u your-name --dsh
 ```
 
 安装内容包括 `.dsh/skills/` 和项目说明。通过 `mini-trellis-remember` 技能记录，需要项目知识时调用 `mem recall`。该平台没有项目级 SessionStart 集成，DSH 压缩转录格式暂未解析。
+
+<a id="t3-discussion"></a>
+## T3 讨论室模式（`--t3-discussion`）
+
+面向多 Agent 讨论室与独立实施 worktree 协作场景，避免 Hook、Python 脚本和会话任务锁带来的额外开销：
+
+```bash
+mini-trellis init --t3-discussion
+mini-trellis doctor
+```
+
+`--t3-discussion` 与经典宿主参数互斥，无需安装 Python：
+
+- 生成精简通用的 `AGENTS.md`、`docs/{README.md,specs,reports,archive}`、`.trellis/.manifest.json` 以及 `.agents/skills/mini-trellis-t3-spec-sync/SKILL.md`（Codex、Antigravity、Oh My Pi 原生自动识别）。
+- 自动确保仓库具备合法 Git `HEAD` 以便直接创建 worktree：已有 `HEAD` 的仓库不改动提交历史；非 Git 目录或 0 提交仓库通过独立临时 `GIT_INDEX_FILE` 仅提交 T3 受管白名单脚手架（不夹带用户已有暂存区）。
+- 自动开启文档卫生门禁（`mem check` 默认附带 `--hygiene`：检出超过 20 KB 或 400 行的 `oversized-doc`、滞留在 `docs/specs/` 下的 `deprecated-spec`，以及相对文件/目录断链）。
+- 每个实施阶段结束时，在实施 worktree 中手动执行 `mini-trellis-t3-spec-sync` 同步 `docs/specs/`、将已完成阶段报告与旧版规范归档至 `docs/archive/`，并运行 `mini-trellis mem check` 验收。

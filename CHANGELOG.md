@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.5.1-local — 2026-12-29
+
+- Adds the opt-in `--t3-discussion` profile (`init`, `refresh`, `doctor`, `status`, `mem`, `migrate`, `upgrade`, `task`, `uninstall`): Python-free and hookless project memory with isolated `GIT_INDEX_FILE` Git baseline bootstrap, lean `AGENTS.md`, `docs/{specs,reports,archive}`, and the manual `mini-trellis-t3-spec-sync` stage wrap-up skill.
+- Adds opt-in document hygiene checks (`mem check --hygiene`, auto-enabled in `t3-discussion`): `docs/archive/` and `doc/archive/` archive recognition, `oversized-doc` (> 20 KB / 400 lines) and `deprecated-spec` checks, and linear `O(n)` relative Markdown file/directory link validation.
+- Adds native Oh My Pi (`--platform omp`) session history discovery and search across `~/.omp/agent/sessions` (OMP v19 `title` + `session` headers, root and subdirectory buckets, custom `sessionDir`, and project-scoped `--include-children` sub-agent merging).
+- Syncs upstream `v0.5.0+` improvements (PRs `#30`, `#32`, `#34`, `#38`, `#39`, `#43`): Codex `.jsonl.zst` streaming (`fzstd`) and `~/.codex/archived_sessions`, unbounded document and session recall with `--continue` pagination and `mem read --successor`, OMP/Pi extension section caching, damaged `AGENTS.md` marker guards, safe `uninstall` default-cancel and path ownership hardening, Python 3.15 Windows reserved-name checks, and catalog link reading notes.
+
+See the [v0.5.1-local release notes](docs/releases/v0.5.1-local.md).
+
 ## v0.5.0-local — 2026-12-13
 
 - Restores the selected task per conversation in Codex, Claude Code and Antigravity. AGY refreshes changed tasks on resume and skips duplicate rendering when inputs are unchanged.

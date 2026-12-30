@@ -6,7 +6,7 @@ Use `mem docs` for current documents. `mem recall` defaults to `--source all`, w
 
 ## Review project knowledge
 
-`mini-trellis mem check --json` inspects local documents. Use `--path docs` to narrow the scope. It checks relative Markdown file links, replacements, duplicates, pending proposals and review dates. It never fetches external URLs, reads dialogue or deletes content. Link checks cover inline relative Markdown links and skip page anchors. Different values for the same named key across files are labeled `conflict-candidate`. Check meaning, scope and exceptions before acting. Conflicts in free prose still need human or agent review.
+`mini-trellis mem check [--hygiene] --json` inspects local documents. Use `--path docs` to narrow the scope. It checks relative Markdown file links, replacements, duplicates, pending proposals and review dates. With `--hygiene` (enabled automatically in `t3-discussion` projects), it also flags oversized active documents (`oversized-doc`, > 20 KB or > 400 lines), retired or version-superseded specs left under `docs/specs/` (`deprecated-spec`), and relative directory links (including nested parentheses). It never fetches external URLs, reads dialogue or deletes content. Different values for the same named key across files are labeled `conflict-candidate`. Check meaning, scope and exceptions before acting. Conflicts in free prose still need human or agent review.
 
 Optional Markdown front matter can include the following fields.
 
@@ -38,7 +38,7 @@ Illustrative output:
   Transient failures receive at most four total attempts, including the first.
 ```
 
-Copy the actual `ref` from your output. References encode source locations, and a later read can report that the source changed. A `superseded` result points to its replacement; see [changed decisions](writing-notes.md#changed-decisions).
+Copy the actual `ref` from your output. References encode source locations, and a later read can report that the source changed. When more recall hits or unread document text remain, pass the returned token to `--continue <next>`. A `superseded` result points to its replacement, and `mini-trellis mem read "<ref>" --successor` opens the verified replacement directly; see [changed decisions](writing-notes.md#changed-decisions).
 
 <a id="sources"></a>
 ## Document sources
@@ -50,9 +50,9 @@ Copy the actual `ref` from your output. References encode source locations, and 
 | `docs/` and `doc/` | Markdown and MDX, read as text |
 | Relative Markdown links | One bounded expansion level within the repository |
 
-Ordinary documents respect `.gitignore`. Runtime files, scripts, secret-like filenames, and dependency/build directories are excluded. Discovery has file, size, depth, and time limits. Warnings and `incomplete` identify a partial search.
+Ordinary documents respect `.gitignore`. `docs/archive/` and `doc/archive/` are recognized as archived documentation alongside `.trellis/` legacy archives. Runtime files, scripts, secret-like filenames, and dependency/build directories are excluded. Warnings and `incomplete` identify any unreadable sources.
 
-The local transcript readers cover Claude Code, Codex, OpenCode V1, and Pi. Platform support is listed in [Agent setup](agents.md#capabilities).
+The local transcript readers cover Claude Code, Codex (`.jsonl`, `.jsonl.zst`, and `~/.codex/archived_sessions`), OpenCode V1, Pi, Oh My Pi (OMP), and Google Antigravity. Platform support is listed in [Agent setup](agents.md#capabilities).
 
 ## Choose a useful query
 

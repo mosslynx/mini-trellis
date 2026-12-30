@@ -6,7 +6,7 @@
 
 ## 检查项目知识
 
-`mini-trellis mem check --json` 只读核对当前项目文档。可加 `--path docs` 缩小范围。它检查相对 Markdown 文件链接、替代关系、重复正文、待确认方案和复核日期。检查不访问网络，不展开会话历史，不自动删除内容。链接检查限行内相对 Markdown 链接，不验证页面锚点。不同文件中同名键的值不同会标为 `conflict-candidate`。请核实语义、适用范围和例外，普通段落中的矛盾仍需人工或 AI 审阅。
+`mini-trellis mem check [--hygiene] --json` 只读核对当前项目文档。可加 `--path docs` 缩小范围。它检查相对 Markdown 文件链接、替代关系、重复正文、待确认方案和复核日期。开启 `--hygiene`（`t3-discussion` 模式默认启用）后，还会额外检出超长活跃文档（`oversized-doc`，超过 20 KB 或 400 行）、滞留在 `docs/specs/` 下的已废弃或旧版本规范（`deprecated-spec`）以及相对目录断链（支持嵌套括号）。检查不访问网络，不展开会话历史，不自动删除内容。不同文件中同名键的值不同会标为 `conflict-candidate`。请核实语义、适用范围和例外，普通段落中的矛盾仍需人工或 AI 审阅。
 
 在可选的 Markdown 文首元数据中使用以下字段。
 
@@ -38,7 +38,7 @@ mini-trellis mem read "<ref-from-recall>"
   transient 失败总共最多尝试四次，包含首次。
 ```
 
-使用时复制实际返回的 `ref`。引用包含来源位置，后续读取时可以提示来源已变化。标记为 `superseded` 的结果会指向替代笔记，见[决定变化后](writing-notes_CN.md#changed-decisions)。
+使用时复制实际返回的 `ref`。引用包含来源位置，后续读取时可以提示来源已变化。仍有后续命中或未读完正文时，将返回的游标传给 `--continue <next>` 分页续读。标记为 `superseded` 的结果会指向替代笔记，使用 `mini-trellis mem read "<ref>" --successor` 可直接打开已校验的替代文档，见[决定变化后](writing-notes_CN.md#changed-decisions)。
 
 <a id="sources"></a>
 ## 文档来源
@@ -50,9 +50,9 @@ mini-trellis mem read "<ref-from-recall>"
 | `docs/` 和 `doc/` | Markdown 与 MDX，按文本读取 |
 | 相对 Markdown 链接 | 在仓库内进行一层有限扩展 |
 
-普通文档遵循 `.gitignore`。运行状态、脚本、疑似密钥文件和依赖/构建目录被排除。发现过程设有文件数量、大小、深度和时间限制，部分搜索会通过告警与 `incomplete` 标明。
+普通文档遵循 `.gitignore`。`docs/archive/` 与 `doc/archive/` 会与 `.trellis/` 历史归档一并识别为归档资料。运行状态、脚本、疑似密钥文件和依赖/构建目录被排除。遇到无法读取的来源时会通过告警与 `incomplete` 标明。
 
-本地对话读取支持 Claude Code、Codex、OpenCode V1 和 Pi，平台差异见 [Agent 配置](agents_CN.md#capabilities)。
+本地对话读取支持 Claude Code、Codex（含 `.jsonl`、`.jsonl.zst` 与 `~/.codex/archived_sessions`）、OpenCode V1、Pi、Oh My Pi（OMP）与 Google Antigravity，平台差异见 [Agent 配置](agents_CN.md#capabilities)。
 
 ## 选择有效查询词
 

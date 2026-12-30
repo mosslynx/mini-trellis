@@ -63,7 +63,7 @@ mini-trellis uninstall --dry-run
 mini-trellis uninstall
 ```
 
-The interactive command asks for confirmation; `-y` skips that prompt. Removing the global npm package alone does not remove project files:
+The interactive command asks for confirmation and defaults to cancel (`[y/N]`); `-y` skips that prompt. Instructions outside the `AGENTS.md` managed block are preserved intact. In `--t3-discussion` projects, uninstall removes only manifest-verified T3-owned scaffold files and empty scaffold directories while keeping user-authored documents under `docs/`. Removing the global npm package alone does not remove project files:
 
 ```bash
 npm uninstall -g mini-trellis
